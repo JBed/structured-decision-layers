@@ -59,8 +59,10 @@ class ExperimentConfig:
     grad_clip: float = 1.0
     lambda_margin: float = 1.0
     lambda_cal: float = 0.25
-    lambda_sparse: float = 1e-3
-    lambda_wta: float = 0.25
+    lambda_sparse: float = 0.05
+    lambda_psi_l2: float = 1e-2
+    lambda_wta: float = 0.10
+    lambda_delta_l2: float = 5e-3
     n_seeds: int = 1
 
     # Evaluation & baselines
@@ -109,6 +111,7 @@ PRESETS: dict[str, ExperimentConfig] = {
         n_heads=4,
         n_layers=2,
         pair_rank=64,
+        dropout=0.10,
         epochs=25,
         batch_size=32,
         n_seeds=1,
@@ -130,6 +133,7 @@ PRESETS: dict[str, ExperimentConfig] = {
         n_heads=4,
         n_layers=2,
         pair_rank=64,
+        dropout=0.10,
         epochs=35,
         batch_size=32,
         n_seeds=3,

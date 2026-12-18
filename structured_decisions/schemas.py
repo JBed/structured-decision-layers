@@ -118,6 +118,69 @@ LogicalConstraint = Union[
 ]
 
 
+def permute_constraints(
+    constraints: Sequence[LogicalConstraint],
+    perm: Sequence[int],
+) -> tuple[LogicalConstraint, ...]:
+    """Remap constraint question indices when questions are reordered by `perm`.
+
+    `perm[new_q] == old_q`, so `inv[old_q] == new_q`.
+    """
+    inv = {int(old_q): new_q for new_q, old_q in enumerate(perm)}
+    remapped: list[LogicalConstraint] = []
+    for c in constraints:
+        if isinstance(c, HierarchyConstraint):
+            remapped.append(
+                HierarchyConstraint(
+                    parent_q=inv[c.parent_q],
+                    child_q=inv[c.child_q],
+                    child_to_parent=c.child_to_parent,
+                    name=c.name,
+                )
+            )
+        elif isinstance(c, MutexConstraint):
+            remapped.append(
+                MutexConstraint(
+                    question_indices=tuple(inv[q] for q in c.question_indices),
+                    positive_option=c.positive_option,
+                    require_at_least_one=c.require_at_least_one,
+                    name=c.name,
+                )
+            )
+        elif isinstance(c, ImplicationConstraint):
+            remapped.append(
+                ImplicationConstraint(
+                    antecedent_q=inv[c.antecedent_q],
+                    antecedent_opt=c.antecedent_opt,
+                    consequent_q=inv[c.consequent_q],
+                    consequent_opt=c.consequent_opt,
+                    name=c.name,
+                )
+            )
+        elif isinstance(c, EquivalenceConstraint):
+            remapped.append(
+                EquivalenceConstraint(
+                    target_q=inv[c.target_q],
+                    target_opt=c.target_opt,
+                    lhs_clauses=tuple((inv[q], o) for q, o in c.lhs_clauses),
+                    mode=c.mode,
+                    name=c.name,
+                )
+            )
+        elif isinstance(c, ParityConstraint):
+            remapped.append(
+                ParityConstraint(
+                    question_indices=tuple(inv[q] for q in c.question_indices),
+                    positive_option=c.positive_option,
+                    parity=c.parity,
+                    name=c.name,
+                )
+            )
+        else:
+            raise TypeError(f"Unsupported constraint type: {type(c)!r}")
+    return tuple(remapped)
+
+
 @dataclass(frozen=True)
 class DecisionBundle:
     """One multi-question decision request with ground-truth labels and constraints."""

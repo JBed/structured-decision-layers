@@ -39,6 +39,7 @@ from structured_decisions.data import (
 )
 from structured_decisions.evaluation import (
     benchmark_latency_scaling,
+    evaluate_exact_joint_distribution,
     evaluate_method,
     export_results_json,
     format_summary_table,
@@ -144,6 +145,12 @@ class TestStructuredDecisionLayers(unittest.TestCase):
             self.assertLess(float((psi_expected - psi_p).abs().max().item()), 1e-5)
             # Symmetry check: psi[b, q, r, c, c'] == psi[b, r, q, c', c]
             self.assertLess(float((psi - psi.permute(0, 2, 1, 4, 3)).abs().max().item()), 1e-6)
+            # Exact double-centering check on both uniform and jagged option masks
+            self.assertLess(float(psi.sum(dim=-1).abs().max().item()), 1e-5)
+            self.assertLess(float(psi.sum(dim=-2).abs().max().item()), 1e-5)
+            _, psi_jagged, _ = m2.forward_potentials(u, hd, ho, om, qm)
+            self.assertLess(float(psi_jagged.sum(dim=-1).abs().max().item()), 1e-5)
+            self.assertLess(float(psi_jagged.sum(dim=-2).abs().max().item()), 1e-5)
 
     def test_zero_degradation_init_and_q1_invariance(self) -> None:
         """Invariant 3: Untrained M1/M2/M3 match B0 at step 0; Q=1 is strictly unchanged."""
@@ -324,22 +331,27 @@ class TestStructuredDecisionLayers(unittest.TestCase):
         o_perm = torch.tensor([1, 2, 0])
 
         with torch.no_grad():
-            lp, wlp, marg = m2b.forward_mixture(u, hd, ho, om, qm)
+            lp, wlp, marg, world_delta = m2b.forward_mixture_full(u, hd, ho, om, qm)
             lp_p, wlp_p, marg_p = m2b.forward_mixture(u[:, q_perm][:, :, o_perm], hd[:, q_perm], ho[:, q_perm][:, :, o_perm], om, qm)
             self.assertLess(float((lp - lp_p).abs().max().item()), 1e-5)
             self.assertLess(float((wlp[:, :, q_perm][:, :, :, o_perm] - wlp_p).abs().max().item()), 1e-5)
             self.assertLess(float((marg[:, q_perm][:, :, o_perm] - marg_p).abs().max().item()), 1e-5)
             # Closed-form marginals must sum to 1.0 on every valid question
             self.assertLess(float((marg.sum(dim=-1) - 1.0).abs().max().item()), 1e-5)
+            # Bounded cosine world_delta and context-dependent pi(x)
+            self.assertLessEqual(float(world_delta.abs().max().item()), 6.01)
+            pi_diff = float((torch.exp(lp[0]) - torch.exp(lp[1])).abs().sum().item())
+            self.assertGreater(pi_diff, 1e-3, f"pi(x) should vary across distinct inputs, got L1={pi_diff}")
 
     def test_higher_order_xor_gate_m2b_m3_beat_m2(self) -> None:
-        """Invariant 10: On 3-way XOR, M2b and M3 reach 0% Hard CVR while B0 & M1 fail."""
+        """Invariant 10: On 3-way XOR, M2b and M3 shatter M2's provable 0.5826-nat pairwise KL floor."""
         xor = build_higher_order_xor_dataset(n_train=280, n_test=80, d_model=32, seed=42)
         tr_l = DataLoader(FeatureCacheDataset(xor["train"]), batch_size=32, shuffle=True, collate_fn=collate_decision_batch)
         te_b = list(DataLoader(FeatureCacheDataset(xor["test"]), batch_size=32, shuffle=False, collate_fn=collate_decision_batch))
 
-        cfg = get_preset_config("smoke", d_hidden=48, n_heads=4, n_layers=2, n_worlds=6, epochs=35, lr=2e-3)
+        cfg = get_preset_config("smoke", d_hidden=48, n_heads=4, n_layers=2, pair_rank=16, n_worlds=6, epochs=35, lr=2e-3)
         m1, _ = train_head("M1", tr_l, None, cfg, d_model=32)
+        m2, _ = train_head("M2", tr_l, None, cfg, d_model=32)
         m2b, _ = train_head("M2b", tr_l, None, cfg, d_model=32)
         m3, _ = train_head("M3", tr_l, None, cfg, d_model=32)
 
@@ -348,10 +360,72 @@ class TestStructuredDecisionLayers(unittest.TestCase):
         r_m2b = evaluate_method("M2b", make_predictor("M2b", m2b, cfg), te_b, n_bootstrap=50)
         r_m3 = evaluate_method("M3", make_predictor("M3", m3, cfg), te_b, n_bootstrap=50)
 
+        ex_m2 = evaluate_exact_joint_distribution("M2", m2, te_b)
+        ex_m2b = evaluate_exact_joint_distribution("M2b", m2b, te_b)
+        ex_m3 = evaluate_exact_joint_distribution("M3", m3, te_b)
+
         self.assertGreater(r_b0["hard_cvr"], 0.95)
         self.assertGreater(r_m1["hard_cvr"], 0.50)
         self.assertEqual(r_m2b["hard_cvr"], 0.0, f"M2b failed XOR: Hard CVR={r_m2b['hard_cvr']}")
         self.assertEqual(r_m3["hard_cvr"], 0.0, f"M3 failed XOR: Hard CVR={r_m3['hard_cvr']}")
+        # Exact parity separation theorem: any pairwise CRF has JointKL >= 0.5826 nats
+        self.assertGreaterEqual(ex_m2["joint_kl"], 0.55, f"M2 violated pairwise KL bound: {ex_m2}")
+        self.assertLess(ex_m2b["joint_kl"], 0.15, f"M2b XOR JointKL too high: {ex_m2b}")
+        self.assertLess(ex_m3["joint_kl"], 0.15, f"M3 XOR JointKL too high: {ex_m3}")
+        self.assertGreater(ex_m2b["valid_dist_mass"], 0.90, f"M2b XOR ValidDistMass too low: {ex_m2b}")
+        self.assertGreater(ex_m3["valid_dist_mass"], 0.90, f"M3 XOR ValidDistMass too low: {ex_m3}")
+
+    def test_b1_permutation_invariance_with_remapped_constraints(self) -> None:
+        """Invariant 13: Remapping constraints in _permute_batch gives B1 exact 0.0 PermFlip."""
+        sim = SyntheticDecisionSimulator(d_model=24, noise_std=1.0, seed=42)
+        r1 = build_regime1_bundles(n_train=8, n_val=4, n_test=6, seed=42)["test"]
+        r2 = build_regime2_ambiguity_bundles(n_train=4, n_test=6, seed=42)["test"]
+        cfg = get_preset_config("smoke")
+        for bundles in (r1, r2):
+            batches = list(DataLoader(sim.extract_dataset(bundles), batch_size=6, collate_fn=collate_decision_batch))
+            res_b1 = evaluate_method("B1", make_predictor("B1", None, cfg), batches, n_bootstrap=20, n_perm_eval=4)
+            self.assertEqual(res_b1["perm_flip_rate"], 0.0, f"B1 perm_flip_rate != 0: {res_b1['perm_flip_rate']}")
+
+    def test_m2_sparse_gate_recovery(self) -> None:
+        """Invariant 14: M2 recovers higher edge gate on coupled pair (0,1) than uncoupled noise questions."""
+        rng = np.random.default_rng(7)
+        d_model = 24
+        q_basis = rng.normal(0.0, 1.0 / np.sqrt(d_model), size=(4, d_model)).astype(np.float32)
+        opt_basis = rng.normal(0.0, 1.0 / np.sqrt(d_model), size=(4, 2, d_model)).astype(np.float32)
+        from structured_decisions.schemas import QuestionSpec
+
+        qs = tuple(QuestionSpec(f"q{i}", "noul", f"Q{i}?", ("no", "yes")) for i in range(4))
+        items = []
+        for i in range(200):
+            c_bit = int(rng.integers(0, 2))
+            y = [c_bit, c_bit, int(rng.integers(0, 2)), int(rng.integers(0, 2))]
+            items.append(
+                {
+                    "bundle_id": f"sparse_{i}",
+                    "regime": "sparse_test",
+                    "domain": "sparse_test",
+                    "unary_logits": np.zeros((4, 2), dtype=np.float32),
+                    "h_dec": (q_basis + rng.normal(0.0, 0.03, size=(4, d_model))).astype(np.float32),
+                    "h_opt": (opt_basis + rng.normal(0.0, 0.03, size=(4, 2, d_model))).astype(np.float32),
+                    "option_counts": [2, 2, 2, 2],
+                    "labels": y,
+                    "questions": qs,
+                    "constraints": (),
+                    "valid_world_posteriors": None,
+                }
+            )
+        tr_l = DataLoader(FeatureCacheDataset(items), batch_size=32, shuffle=True, collate_fn=collate_decision_batch)
+        cfg = get_preset_config("smoke", d_hidden=48, n_heads=4, n_layers=1, pair_rank=16, epochs=25, lr=3e-3, lambda_sparse=0.05, lambda_psi_l2=1e-2)
+        m2, _ = train_head("M2", tr_l, None, cfg, d_model=d_model)
+        b = collate_decision_batch(items[:16])
+        with torch.no_grad():
+            _, psi, g = m2.forward_potentials(b["unary_logits"], b["h_dec"], b["h_opt"], b["option_mask"], b["question_mask"])
+        g_mean = g.mean(dim=0).numpy()
+        g_coupled = float(g_mean[0, 1])
+        uncoupled = [g_mean[i, j] for i in range(4) for j in range(4) if i != j and {i, j} != {0, 1}]
+        mean_uncoupled = float(np.mean(uncoupled))
+        self.assertGreater(g_coupled, mean_uncoupled + 0.15, f"M2 did not separate coupled gate ({g_coupled:.3f}) from uncoupled ({mean_uncoupled:.3f})")
+        self.assertLess(float(psi.abs().max().item()), 15.0, "M2 psi magnitude exploded")
 
     def test_multi_cluster_rank_dataset_and_solver(self) -> None:
         """Invariant 11: Multi-cluster independent-pairs dataset builds valid constraints and trains M2 & M2b."""

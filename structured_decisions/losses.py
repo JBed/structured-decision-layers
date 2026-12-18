@@ -97,7 +97,8 @@ def m2_composite_loss(
     question_mask: torch.Tensor,
     lambda_margin: float = 0.5,
     lambda_cal: float = 0.25,
-    lambda_sparse: float = 1e-2,
+    lambda_sparse: float = 0.05,
+    lambda_psi_l2: float = 1e-2,
     bp_iters: int = 4,
     margin_gamma: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -131,18 +132,33 @@ def m2_composite_loss(
     bp_probs = torch.where(option_mask, torch.exp(bp_logp), torch.zeros_like(bp_logp))
     l_cal = _masked_brier(bp_probs, targets, option_mask, question_mask)
 
-    # 4. Off-diagonal edge-gate sparsity penalty
+    # 4. Off-diagonal edge-gate sparsity & pairwise potential L2 regularization
     off_diag = ~torch.eye(q_max, dtype=torch.bool, device=device).unsqueeze(0)
-    valid_pairs = (question_mask.unsqueeze(2) & question_mask.unsqueeze(1) & off_diag).float()
+    valid_pair_bool = question_mask.unsqueeze(2) & question_mask.unsqueeze(1) & off_diag
+    valid_pairs = valid_pair_bool.float()
     l_sparse = (g * valid_pairs).sum() / valid_pairs.sum().clamp(min=1.0)
 
-    total = l_pll + lambda_margin * l_margin + lambda_cal * l_cal + lambda_sparse * l_sparse
+    valid_opt_pair = (
+        valid_pair_bool.unsqueeze(-1).unsqueeze(-1)
+        & option_mask.unsqueeze(2).unsqueeze(4)
+        & option_mask.unsqueeze(1).unsqueeze(3)
+    ).float()
+    l_psi_l2 = (psi.pow(2) * valid_opt_pair).sum() / valid_opt_pair.sum().clamp(min=1.0)
+
+    total = (
+        l_pll
+        + lambda_margin * l_margin
+        + lambda_cal * l_cal
+        + lambda_sparse * l_sparse
+        + lambda_psi_l2 * l_psi_l2
+    )
     return total, {
         "loss": float(total.item()),
         "pll": float(l_pll.item()),
         "margin": float(l_margin.item()),
         "cal": float(l_cal.item()),
         "sparse": float(l_sparse.item()),
+        "psi_l2": float(l_psi_l2.item()),
     }
 
 
@@ -154,9 +170,11 @@ def m2b_mixture_loss(
     option_mask: torch.Tensor,
     question_mask: torch.Tensor,
     lambda_cal: float = 0.25,
-    lambda_wta: float = 0.25,
+    lambda_wta: float = 0.10,
+    world_delta: torch.Tensor | None = None,
+    lambda_delta_l2: float = 5e-3,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """M2b loss: exact per-question joint NLL + WTA-on-likelihood sharpening + exact marginal Brier."""
+    """M2b loss: exact per-question joint NLL + WTA-on-likelihood sharpening + exact marginal Brier + delta L2."""
     bsz, n_worlds, _q_max, c_max = world_log_probs.shape
     safe_t = targets.clamp(min=0, max=c_max - 1)
     idx = safe_t[:, None, :, None].expand(-1, n_worlds, -1, 1)
@@ -173,11 +191,19 @@ def m2b_mixture_loss(
 
     l_cal = _masked_brier(marg_probs, targets, option_mask, question_mask)
     total = l_nll + lambda_wta * l_wta + lambda_cal * l_cal
+    l_delta_val = 0.0
+    if world_delta is not None and lambda_delta_l2 > 0.0:
+        valid_m_opt = (option_mask & question_mask.unsqueeze(-1)).unsqueeze(1).expand_as(world_delta).float()
+        l_delta_l2 = (world_delta.pow(2) * valid_m_opt).sum() / valid_m_opt.sum().clamp(min=1.0)
+        total = total + lambda_delta_l2 * l_delta_l2
+        l_delta_val = float(l_delta_l2.item())
+
     return total, {
         "loss": float(total.item()),
         "nll": float(l_nll.item()),
         "wta": float(l_wta.item()),
         "cal": float(l_cal.item()),
+        "delta_l2": l_delta_val,
     }
 
 

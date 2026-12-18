@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -12,9 +14,19 @@ import torch
 
 from .baselines import predict_b0_independent, predict_b1_oracle_ilp
 from .config import ExperimentConfig
-from .heads import NEG_INF, masked_softmax
-from .inference import latent_beam_decode, mixture_exact_candidate_decode, parallel_max_product_icm
-from .schemas import build_hard_pairwise_mask, check_hard_constraints, compute_soft_coherence_gap
+from .heads import NEG_INF, masked_log_softmax, masked_softmax
+from .inference import (
+    exact_joint_inference,
+    latent_beam_decode,
+    mixture_exact_candidate_decode,
+    parallel_max_product_icm,
+)
+from .schemas import (
+    build_hard_pairwise_mask,
+    check_hard_constraints,
+    compute_soft_coherence_gap,
+    permute_constraints,
+)
 
 PredictFn = Callable[[dict[str, Any]], tuple[torch.Tensor, torch.Tensor]]
 
@@ -153,7 +165,8 @@ def _permute_batch(batch: dict[str, Any], perm: list[int]) -> dict[str, Any]:
     out["question_mask"] = batch["question_mask"][:, full_p]
     out["labels"] = batch["labels"][:, full_p]
     out["questions"] = [tuple(batch["questions"][0][i] for i in perm)]
-    out["constraints"] = [()]  # not used by neural predictors during perm check
+    out["option_counts"] = [[batch["option_counts"][0][i] for i in perm]]
+    out["constraints"] = [permute_constraints(batch["constraints"][0], perm)]
     return out
 
 
@@ -269,6 +282,125 @@ def evaluate_method(
             "hard_cvr": paired_bootstrap_ci(per_ex["hard_cvr"], b0_per_example["hard_cvr"], n_bootstrap, seed),
         }
     return result
+
+
+@torch.no_grad()
+def evaluate_exact_joint_distribution(
+    method: str,
+    model: torch.nn.Module | None,
+    batches: Sequence[dict[str, Any]],
+    device: str | torch.device = "cpu",
+    max_states: int = 1024,
+) -> dict[str, float]:
+    """Compute exact joint KL D_KL(P* || P_theta), joint NLL, and total valid-world mass.
+
+    Evaluates every bundle with `valid_world_posteriors` whose joint state space
+    satisfies `prod(option_counts) <= max_states`.
+    """
+    if model is not None:
+        model.eval()
+
+    kls: list[float] = []
+    nlls: list[float] = []
+    valid_masses: list[float] = []
+
+    for batch in batches:
+        u = batch["unary_logits"].to(device)
+        hd = batch["h_dec"].to(device)
+        ho = batch["h_opt"].to(device)
+        om = batch["option_mask"].to(device)
+        qm = batch["question_mask"].to(device)
+        bsz, q_max, _ = u.shape
+
+        if method == "B0":
+            b0_lp = masked_log_softmax(u, om, dim=-1)
+        elif method == "M1":
+            assert model is not None
+            m1_lp = masked_log_softmax(model(u, hd, ho, om, qm), om, dim=-1)
+        elif method == "M2":
+            assert model is not None
+            tu_m2, psi_m2, _ = model.forward_potentials(u, hd, ho, om, qm)
+        elif method == "M2b":
+            assert model is not None
+            log_pi_m2b, wlp_m2b, _ = model.forward_mixture(u, hd, ho, om, qm)
+        elif method == "M3":
+            assert model is not None
+        else:
+            raise ValueError(f"Unsupported method for exact joint evaluation: {method!r}")
+
+        for b in range(bsz):
+            vwp = batch["valid_world_posteriors"][b]
+            if vwp is None:
+                continue
+            opt_counts = batch["option_counts"][b]
+            n_q = len(opt_counts)
+            n_states = math.prod(opt_counts)
+            if n_states > max_states:
+                continue
+
+            combos = list(itertools.product(*[range(c) for c in opt_counts]))
+            if method == "B0":
+                all_y = torch.tensor(combos, dtype=torch.long, device=device)  # [N, Q]
+                lp_states = torch.zeros(n_states, dtype=u.dtype, device=device)
+                for q in range(n_q):
+                    lp_states = lp_states + b0_lp[b, q, all_y[:, q]]
+                p_theta = torch.exp(lp_states).detach().cpu().numpy()
+            elif method == "M1":
+                all_y = torch.tensor(combos, dtype=torch.long, device=device)
+                lp_states = torch.zeros(n_states, dtype=u.dtype, device=device)
+                for q in range(n_q):
+                    lp_states = lp_states + m1_lp[b, q, all_y[:, q]]
+                p_theta = torch.exp(lp_states).detach().cpu().numpy()
+            elif method == "M2":
+                ex = exact_joint_inference(tu_m2[b], psi_m2[b], om[b], qm[b])
+                combos = ex["combos"]
+                p_theta = ex["state_probs"].detach().cpu().numpy()
+            elif method == "M2b":
+                all_y = torch.tensor(combos, dtype=torch.long, device=device)  # [N, Q]
+                n_worlds = log_pi_m2b.shape[1]
+                world_lp_states = torch.zeros((n_states, n_worlds), dtype=u.dtype, device=device)
+                for q in range(n_q):
+                    # wlp_m2b[b, :, q, :] is [M, C]; gather all_y[:, q] -> [N, M]
+                    world_lp_states = world_lp_states + wlp_m2b[b, :, q, :][:, all_y[:, q]].transpose(0, 1)
+                joint_lp = torch.logsumexp(log_pi_m2b[b].unsqueeze(0) + world_lp_states, dim=-1)
+                p_theta = torch.exp(joint_lp).detach().cpu().numpy()
+            else:  # M3
+                all_y_pad = torch.zeros((n_states, q_max), dtype=torch.long, device=device)
+                all_y_pad[:, :n_q] = torch.tensor(combos, dtype=torch.long, device=device)
+                tf = model.forward_teacher_forced(
+                    u[b : b + 1].expand(n_states, -1, -1),
+                    hd[b : b + 1].expand(n_states, -1, -1),
+                    ho[b : b + 1].expand(n_states, -1, -1, -1),
+                    om[b : b + 1].expand(n_states, -1, -1),
+                    qm[b : b + 1].expand(n_states, -1),
+                    all_y_pad,
+                    random_order=False,
+                )
+                ord_lp = masked_log_softmax(tf["ordered_logits"], tf["ordered_option_mask"], dim=-1)
+                safe_t = tf["ordered_targets"].clamp(min=0, max=ord_lp.shape[-1] - 1)
+                tok_lp = ord_lp.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
+                joint_lp = (tok_lp * tf["ordered_question_mask"].float()).sum(dim=-1)
+                p_theta = torch.exp(joint_lp).detach().cpu().numpy()
+
+            p_theta_map = {tuple(int(x) for x in c): float(p) for c, p in zip(combos, p_theta)}
+            world_map = {tuple(int(x) for x in w): float(pw) for w, pw in vwp}
+            valid_masses.append(float(sum(p_theta_map.get(w, 0.0) for w in world_map)))
+            kl_val = 0.0
+            nll_val = 0.0
+            for w, p_true in world_map.items():
+                if p_true > 0.0:
+                    q_prob = max(p_theta_map.get(w, 0.0), 1e-12)
+                    kl_val += p_true * math.log(p_true / q_prob)
+                    nll_val -= p_true * math.log(q_prob)
+            kls.append(kl_val)
+            nlls.append(nll_val)
+
+    return {
+        "joint_kl": float(np.mean(kls)) if kls else float("nan"),
+        "joint_nll": float(np.mean(nlls)) if nlls else float("nan"),
+        "valid_dist_mass": float(np.mean(valid_masses)) if valid_masses else float("nan"),
+        "n_evaluated": len(kls),
+    }
 
 
 @torch.no_grad()

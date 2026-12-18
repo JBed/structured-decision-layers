@@ -171,6 +171,8 @@ def exact_joint_inference(
         "exact_marginals": exact_marginals,
         "map_assignment": all_y[0, best_idx],
         "map_energy": float(energies[best_idx].item()),
+        "combos": combos,
+        "state_probs": state_probs,
     }
 
 

@@ -105,10 +105,11 @@ def train_head(
                     lambda_margin=cfg.lambda_margin,
                     lambda_cal=cfg.lambda_cal,
                     lambda_sparse=cfg.lambda_sparse,
+                    lambda_psi_l2=cfg.lambda_psi_l2,
                     bp_iters=min(4, cfg.bp_iters),
                 )
             elif head_type == "M2b":
-                log_pi, wlp, marg = model.forward_mixture(
+                log_pi, wlp, marg, world_delta = model.forward_mixture_full(
                     b["unary_logits"], b["h_dec"], b["h_opt"], b["option_mask"], b["question_mask"]
                 )
                 loss, _ = m2b_mixture_loss(
@@ -120,6 +121,8 @@ def train_head(
                     b["question_mask"],
                     lambda_cal=cfg.lambda_cal,
                     lambda_wta=cfg.lambda_wta,
+                    world_delta=world_delta,
+                    lambda_delta_l2=cfg.lambda_delta_l2,
                 )
             else:
                 tf = model.forward_teacher_forced(
@@ -169,10 +172,11 @@ def train_head(
                             lambda_margin=cfg.lambda_margin,
                             lambda_cal=cfg.lambda_cal,
                             lambda_sparse=cfg.lambda_sparse,
+                            lambda_psi_l2=cfg.lambda_psi_l2,
                             bp_iters=min(4, cfg.bp_iters),
                         )
                     elif head_type == "M2b":
-                        log_pi, wlp, marg = model.forward_mixture(
+                        log_pi, wlp, marg, world_delta = model.forward_mixture_full(
                             b["unary_logits"], b["h_dec"], b["h_opt"], b["option_mask"], b["question_mask"]
                         )
                         vloss, _ = m2b_mixture_loss(
@@ -184,6 +188,8 @@ def train_head(
                             b["question_mask"],
                             lambda_cal=cfg.lambda_cal,
                             lambda_wta=cfg.lambda_wta,
+                            world_delta=world_delta,
+                            lambda_delta_l2=cfg.lambda_delta_l2,
                         )
                     else:
                         tf = model.forward_teacher_forced(

@@ -177,8 +177,9 @@ class NeuralFactorCRFHead(nn.Module):
         # Exact zero bilinear core: step-0 psi == 0 AND dL/dA != 0 on step 1
         self.bilinear_a = nn.Parameter(torch.zeros(pair_rank, pair_rank))
         edge_out = nn.Linear(d_hidden // 2, 1)
-        nn.init.constant_(edge_out.bias, 1.0)
+        nn.init.constant_(edge_out.bias, 0.0)
         self.edge_mlp = nn.Sequential(
+            nn.LayerNorm(2 * d_hidden),
             nn.Linear(2 * d_hidden, d_hidden // 2),
             nn.GELU(),
             edge_out,
@@ -207,16 +208,21 @@ class NeuralFactorCRFHead(nn.Module):
         tilde_u = (unary_logits + delta_u * has_siblings * opt_f).masked_fill(~option_mask, NEG_INF)
 
         # Symmetric low-rank bilinear pairwise potential psi[b, q, r, c, c']
-        f = self.pair_mlp(joint_opt) * opt_f.unsqueeze(-1)  # [B, Q, C, R]
+        # Centering f across valid options per question enforces exact zero-mean double-centering on psi in O(Q*C*R)
+        f_raw = self.pair_mlp(joint_opt) * opt_f.unsqueeze(-1)  # [B, Q, C, R]
+        n_opts = opt_f.sum(dim=2, keepdim=True).clamp(min=1.0).unsqueeze(-1)  # [B, Q, 1, 1]
+        f_mean = f_raw.sum(dim=2, keepdim=True) / n_opts
+        f = (f_raw - f_mean) * opt_f.unsqueeze(-1)
         sym_s = 0.5 * (self.bilinear_a + self.bilinear_a.transpose(0, 1))
         f_s = torch.einsum("bqcr,rs->bqcs", f, sym_s)
         raw_psi = torch.einsum("bqcs,brds->bqrcd", f_s, f) / math.sqrt(self.pair_rank)
 
-        # Strictly symmetric edge gate g[b, q, r]
+        # Strictly symmetric bounded-logit edge gate g[b, q, r] (cannot saturate into dead sigmoid)
         zi = z_q_ctx.unsqueeze(2)
         zj = z_q_ctx.unsqueeze(1)
         edge_feat = torch.cat([zi * zj, torch.abs(zi - zj)], dim=-1)
-        g = 0.05 + 0.95 * torch.sigmoid(self.edge_mlp(edge_feat).squeeze(-1))
+        edge_logit = 3.5 * torch.tanh(self.edge_mlp(edge_feat).squeeze(-1) / 3.5)
+        g = torch.sigmoid(edge_logit)
 
         off_diag = ~torch.eye(q_max, dtype=torch.bool, device=device).unsqueeze(0)
         valid_q_pair = question_mask.unsqueeze(2) & question_mask.unsqueeze(1) & off_diag
@@ -227,7 +233,14 @@ class NeuralFactorCRFHead(nn.Module):
             & option_mask.unsqueeze(2).unsqueeze(4)
             & option_mask.unsqueeze(1).unsqueeze(3)
         )
-        psi = (g.unsqueeze(-1).unsqueeze(-1) * raw_psi) * valid_opt_pair.float()
+        valid_opt_pair_f = valid_opt_pair.float()
+        # Per-edge scalar RMS cap preserves exact double-centering & breaks g*raw_psi scale loophole
+        raw_psi = raw_psi * valid_opt_pair_f
+        cnt = valid_opt_pair_f.sum(dim=(-2, -1), keepdim=True).clamp(min=1.0)
+        rms = torch.sqrt((raw_psi.pow(2) * valid_opt_pair_f).sum(dim=(-2, -1), keepdim=True) / cnt + 1e-6)
+        psi_max = 5.0
+        bounded_raw = raw_psi * (psi_max / (psi_max + rms))
+        psi = (g.unsqueeze(-1).unsqueeze(-1) * bounded_raw) * valid_opt_pair_f
         return tilde_u, psi, g
 
 
@@ -275,6 +288,8 @@ class MixtureOfWorldsHead(nn.Module):
         self.slot_q = nn.Linear(d_hidden, d_hidden, bias=False)
         self.slot_k = nn.Linear(d_hidden, d_hidden, bias=False)
         self.slot_v = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.pooled_norm = nn.LayerNorm(d_hidden)
+        self.slot_gru = nn.GRUCell(d_hidden, d_hidden)
         self.slot_update_norm = nn.LayerNorm(d_hidden)
         self.slot_mlp = nn.Sequential(
             nn.Linear(d_hidden, 2 * d_hidden),
@@ -284,25 +299,29 @@ class MixtureOfWorldsHead(nn.Module):
         self.world_out_norm = nn.LayerNorm(d_hidden)
 
         self.pi_head = nn.Sequential(
-            nn.LayerNorm(d_hidden),
-            nn.Linear(d_hidden, 1),
+            nn.LayerNorm(2 * d_hidden),
+            nn.Linear(2 * d_hidden, d_hidden // 2),
+            nn.GELU(),
+            nn.Linear(d_hidden // 2, 1),
         )
         self.world_opt_proj = nn.Linear(d_hidden, d_hidden)
         nn.init.xavier_uniform_(self.world_opt_proj.weight)
         nn.init.zeros_(self.world_opt_proj.bias)
         self.opt_world_proj = nn.Linear(d_hidden, d_hidden)
+        self.world_scale_logit = nn.Parameter(torch.zeros(()))
 
-    def forward_mixture(
+    def forward_mixture_full(
         self,
         unary_logits: torch.Tensor,
         h_dec: torch.Tensor,
         h_opt: torch.Tensor,
         option_mask: torch.Tensor,
         question_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (log_pi [B, M], world_log_probs [B, M, Q, C], exact_marginals [B, Q, C])."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (log_pi [B, M], world_log_probs [B, M, Q, C], exact_marginals [B, Q, C], world_delta [B, M, Q, C])."""
         bsz, q_max, c_max = unary_logits.shape
         opt_f = option_mask.float()
+        q_f = question_mask.float()
 
         z_opt, z_q, _ = self.bottleneck(unary_logits, h_dec, h_opt, option_mask, question_mask)
         z_q_ctx = self.set_encoder(z_q, question_mask)
@@ -315,7 +334,7 @@ class MixtureOfWorldsHead(nn.Module):
         )
         opt_ctx = self.opt_fuse(joint_opt) * opt_f.unsqueeze(-1)  # [B, Q, C, H]
 
-        # Option-Level Competitive Slot Attention over flattened (q, c) option tokens
+        # Option-Level Competitive Slot Attention with GRU slot update
         opt_flat = opt_ctx.reshape(bsz, q_max * c_max, self.d_hidden)
         flat_mask = option_mask.reshape(bsz, q_max * c_max)
         k_opt = self.slot_k(opt_flat)
@@ -331,23 +350,46 @@ class MixtureOfWorldsHead(nn.Module):
             attn = F.softmax(attn_logits, dim=1) * flat_mask.unsqueeze(1).float()
             attn_w = attn / (attn.sum(dim=-1, keepdim=True) + 1e-6)
             pooled = torch.einsum("bmn,bnh->bmh", attn_w, v_opt)
-            slots = slots + self.slot_mlp(self.slot_update_norm(slots + pooled))
+            pooled_n = self.pooled_norm(pooled)
+            slots = self.slot_gru(
+                pooled_n.reshape(bsz * self.n_worlds, self.d_hidden),
+                slots.reshape(bsz * self.n_worlds, self.d_hidden),
+            ).reshape(bsz, self.n_worlds, self.d_hidden)
+            slots = slots + self.slot_mlp(self.slot_update_norm(slots))
 
         slots_n = self.world_out_norm(slots)
-        log_pi = F.log_softmax(self.pi_head(slots_n).squeeze(-1), dim=-1)  # [B, M]
+        ctx_global = (z_q_ctx * q_f.unsqueeze(-1)).sum(dim=1) / q_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        ctx_exp_m = ctx_global.unsqueeze(1).expand_as(slots_n)
+        log_pi = F.log_softmax(self.pi_head(torch.cat([slots_n, ctx_exp_m], dim=-1)).squeeze(-1), dim=-1)  # [B, M]
 
-        slot_p = self.world_opt_proj(slots_n)        # [B, M, H]
-        opt_k = self.opt_world_proj(opt_ctx)         # [B, Q, C, H]
-        world_delta = torch.einsum("bmh,bqch->bmqc", slot_p, opt_k) * (2.0 * scale)
+        # Cosine-normalized, bounded world modulation for OOD calibration
+        slot_p = F.normalize(self.world_opt_proj(slots_n), dim=-1, eps=1e-6)  # [B, M, H]
+        opt_k = F.normalize(self.opt_world_proj(opt_ctx), dim=-1, eps=1e-6)   # [B, Q, C, H]
+        world_scale = 6.0 * torch.sigmoid(self.world_scale_logit)
 
         has_siblings_m = (question_mask.sum(dim=1) > 1).float().view(bsz, 1, 1, 1)
         opt_mask_m = option_mask.unsqueeze(1).expand(-1, self.n_worlds, -1, -1)
-        world_logits = tilde_u.unsqueeze(1) + world_delta * has_siblings_m * opt_mask_m.float()
+        world_delta = torch.einsum("bmh,bqch->bmqc", slot_p, opt_k) * world_scale * has_siblings_m * opt_mask_m.float()
+        world_logits = tilde_u.unsqueeze(1) + world_delta
         world_log_probs = masked_log_softmax(world_logits, opt_mask_m, dim=-1)
 
         pi = torch.exp(log_pi)
         world_probs = torch.where(opt_mask_m, torch.exp(world_log_probs), torch.zeros_like(world_log_probs))
         marg_probs = torch.einsum("bm,bmqc->bqc", pi, world_probs)
+        return log_pi, world_log_probs, marg_probs, world_delta
+
+    def forward_mixture(
+        self,
+        unary_logits: torch.Tensor,
+        h_dec: torch.Tensor,
+        h_opt: torch.Tensor,
+        option_mask: torch.Tensor,
+        question_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (log_pi [B, M], world_log_probs [B, M, Q, C], exact_marginals [B, Q, C])."""
+        log_pi, world_log_probs, marg_probs, _ = self.forward_mixture_full(
+            unary_logits, h_dec, h_opt, option_mask, question_mask
+        )
         return log_pi, world_log_probs, marg_probs
 
 
