@@ -130,7 +130,7 @@ class FrozenDecisionExtractor:
     def extract_bundle(self, bundle: DecisionBundle) -> dict[str, Any]:
         """Run one frozen single-pass forward and return cached numpy arrays + timing."""
         from wev.api import SystemOneRequest
-        from wev.model import rows_of
+        from wev.model import PREFIX_MIN_SAVED, rows_of
 
         t0 = time.perf_counter()
         req = SystemOneRequest(
@@ -146,44 +146,74 @@ class FrozenDecisionExtractor:
 
         with self.model._lock:
             if self.hybrid:
-                from transformers import DynamicCache
-
                 s_ids, s_pos, branches = rows_of(enc)
                 q_count = len(branches)
-                with self.model._autocast():
-                    cache = self.model.lm(
-                        input_ids=torch.tensor([s_ids], device=self.device),
-                        position_ids=torch.tensor([s_pos], device=self.device),
-                        past_key_values=DynamicCache(config=self.model.lm.config),
-                        use_cache=True,
-                    ).past_key_values
-                    if q_count > 1:
-                        cache.reorder_cache(torch.zeros(q_count, dtype=torch.long, device=self.device))
-                    n_branch = max(len(r["ids"]) for r in branches)
-                    ids = torch.full((q_count, n_branch), self.model.pad_id, dtype=torch.long, device=self.device)
-                    pos = torch.zeros((q_count, n_branch), dtype=torch.long, device=self.device)
-                    att = torch.zeros((q_count, len(s_ids) + n_branch), dtype=torch.long, device=self.device)
-                    att[:, : len(s_ids)] = 1
-                    for i, r in enumerate(branches):
-                        ids[i, : len(r["ids"])] = torch.tensor(r["ids"], device=self.device)
-                        pos[i, : len(r["pos"])] = torch.tensor(r["pos"], device=self.device)
-                        att[i, len(s_ids) : len(s_ids) + len(r["ids"])] = 1
-                    h = self.model.lm(
-                        input_ids=ids,
-                        position_ids=pos,
-                        attention_mask=att,
-                        past_key_values=cache,
-                        use_cache=True,
-                    ).last_hidden_state.float()
+                use_prefix = (len(enc["decide_idx"]) - 1) * enc["seg"].count(0) > PREFIX_MIN_SAVED
+                if use_prefix:
+                    from transformers import DynamicCache
 
-                for i, r in enumerate(branches):
-                    hd = h[i, r["decide"]]
-                    ho = h[i, torch.tensor(r["opts"], device=self.device)]
-                    raw_z = self.model.head(hd, ho) / self.temperature
-                    u = F.log_softmax(raw_z.float(), dim=-1)
-                    h_dec_list.append(hd.cpu())
-                    h_opt_list.append(ho.cpu())
-                    unary_list.append(u.cpu())
+                    with self.model._autocast():
+                        cache = self.model.lm(
+                            input_ids=torch.tensor([s_ids], device=self.device),
+                            position_ids=torch.tensor([s_pos], device=self.device),
+                            past_key_values=DynamicCache(config=self.model.lm.config),
+                            use_cache=True,
+                        ).past_key_values
+                        if q_count > 1:
+                            cache.reorder_cache(torch.zeros(q_count, dtype=torch.long, device=self.device))
+                        n_branch = max(len(r["ids"]) for r in branches)
+                        ids = torch.full((q_count, n_branch), self.model.pad_id, dtype=torch.long, device=self.device)
+                        pos = torch.zeros((q_count, n_branch), dtype=torch.long, device=self.device)
+                        att = torch.zeros((q_count, len(s_ids) + n_branch), dtype=torch.long, device=self.device)
+                        att[:, : len(s_ids)] = 1
+                        for i, r in enumerate(branches):
+                            ids[i, : len(r["ids"])] = torch.tensor(r["ids"], device=self.device)
+                            pos[i, : len(r["pos"])] = torch.tensor(r["pos"], device=self.device)
+                            att[i, len(s_ids) : len(s_ids) + len(r["ids"])] = 1
+                        h = self.model.lm(
+                            input_ids=ids,
+                            position_ids=pos,
+                            attention_mask=att,
+                            past_key_values=cache,
+                            use_cache=True,
+                        ).last_hidden_state.float()
+
+                    for i, r in enumerate(branches):
+                        hd = h[i, r["decide"]]
+                        ho = h[i, torch.tensor(r["opts"], device=self.device)]
+                        raw_z = self.model.head(hd, ho) / self.temperature
+                        u = F.log_softmax(raw_z.float(), dim=-1)
+                        h_dec_list.append(hd.cpu())
+                        h_opt_list.append(ho.cpu())
+                        unary_list.append(u.cpu())
+                else:
+                    # Mirror wev.model.DecisionModel.forward_rows_batch for short states
+                    rows = [(s_ids + r["ids"], s_pos + r["pos"]) for r in branches]
+                    n_max = max(len(r_ids) for r_ids, _ in rows)
+                    ids = torch.full((q_count, n_max), self.model.pad_id, dtype=torch.long, device=self.device)
+                    pos = torch.zeros((q_count, n_max), dtype=torch.long, device=self.device)
+                    att = torch.zeros((q_count, n_max), dtype=torch.long, device=self.device)
+                    for i, (r_ids, r_pos) in enumerate(rows):
+                        ids[i, : len(r_ids)] = torch.tensor(r_ids, device=self.device)
+                        pos[i, : len(r_pos)] = torch.tensor(r_pos, device=self.device)
+                        att[i, : len(r_ids)] = 1
+                    with self.model._autocast():
+                        h = self.model.lm(
+                            input_ids=ids,
+                            position_ids=pos,
+                            attention_mask=att,
+                            use_cache=False,
+                        ).last_hidden_state.float()
+
+                    s_len = len(s_ids)
+                    for i, r in enumerate(branches):
+                        hd = h[i, s_len + r["decide"]]
+                        ho = h[i, torch.tensor([s_len + o for o in r["opts"]], device=self.device)]
+                        raw_z = self.model.head(hd, ho) / self.temperature
+                        u = F.log_softmax(raw_z.float(), dim=-1)
+                        h_dec_list.append(hd.cpu())
+                        h_opt_list.append(ho.cpu())
+                        unary_list.append(u.cpu())
             else:
                 hs = self.model.hidden_batch([enc])[0]
                 for d_idx, o_idxs in zip(enc["decide_idx"], enc["opt_idx"]):
