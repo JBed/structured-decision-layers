@@ -1,0 +1,13 @@
+# Core numerical / PyTorch stack (Colab preinstalls CUDA torch; pip install wev-ai + extras)
+torch>=2.3
+numpy>=1.26
+scipy>=1.11
+scikit-learn>=1.4
+matplotlib>=3.8
+
+# Open-weights Decision Model & HF Hub stack (GPU / Colab)
+wev-ai>=0.2.0
+datasets>=3.0
+accelerate>=0.30
+safetensors>=0.4
+huggingface_hub>=0.24

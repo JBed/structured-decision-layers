@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "structured-decision-layers"
+version = "0.1.0"
+description = "Lightweight structured prediction layers on frozen System-One decision models (OpenJev-4B / OpenJev-1.7B) for single-pass cross-question coherence."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.3",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "wev-ai>=0.2.0",
+    "transformers>=5.17,<6",
+    "datasets>=3.0",
+    "accelerate>=0.30",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.24",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["structured_decisions*"]
