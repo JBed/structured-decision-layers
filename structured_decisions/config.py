@@ -39,6 +39,8 @@ class ExperimentConfig:
     n_heads: int = 4
     n_layers: int = 2
     pair_rank: int = 64
+    n_worlds: int = 8
+    slot_iters: int = 2
     dropout: float = 0.0
 
     # Structured inference
@@ -55,9 +57,10 @@ class ExperimentConfig:
     lr: float = 1e-3
     weight_decay: float = 1e-2
     grad_clip: float = 1.0
-    lambda_margin: float = 0.5
+    lambda_margin: float = 1.0
     lambda_cal: float = 0.25
-    lambda_sparse: float = 1e-2
+    lambda_sparse: float = 1e-3
+    lambda_wta: float = 0.25
     n_seeds: int = 1
 
     # Evaluation & baselines

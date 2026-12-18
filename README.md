@@ -14,8 +14,9 @@ Instead of paying for autoregressive JSON text generation or retraining a decisi
 | **`B1`: OracleSymbolicILP** | 1× | 0 | Yes | Hard rules only | Requires hand-coded rules |
 | **`B2`: AutoregressiveJson** | 1× + decode | 30–250+ | No | Yes | Yes |
 | **`M1`: CrossQuestionSetHead** | 1× | 0 | **Yes** | No (factorized) | **Yes** |
-| **`M2`: NeuralFactorCRFHead** | **1×** | **0** | **Yes** | **Yes (Pairwise Energy + BP/MAP)** | **Yes** |
-| **`M3`: LatentPointerARHead** | **1×** | **0** | Approx. | **Yes (Higher-Order Beam)** | **Yes** |
+| **`M2`: NeuralFactorCRFHead** | **1×** | **0** | **Yes** | **Yes (Pairwise Energy + Vectorized ICM)** | **Yes** |
+| **`M2b`: MixtureOfWorldsHead** | **1×** | **0** | **Yes** | **Yes (Exact $k$-way Mixture + Slot Attention)** | **Yes** |
+| **`M3`: LatentPointerARHead** | **1×** | **0** | Approx. | **Yes (KV-Cached Higher-Order Beam)** | **Yes** |
 
 ## Directory Layout
 

@@ -174,12 +174,14 @@ class NeuralFactorCRFHead(nn.Module):
             nn.GELU(),
             nn.Linear(d_hidden, pair_rank),
         )
-        # Zero-initialized bilinear core: psi == 0 at step 0 AND dL/dA != 0 on step 1
+        # Exact zero bilinear core: step-0 psi == 0 AND dL/dA != 0 on step 1
         self.bilinear_a = nn.Parameter(torch.zeros(pair_rank, pair_rank))
+        edge_out = nn.Linear(d_hidden // 2, 1)
+        nn.init.constant_(edge_out.bias, 1.0)
         self.edge_mlp = nn.Sequential(
             nn.Linear(2 * d_hidden, d_hidden // 2),
             nn.GELU(),
-            nn.Linear(d_hidden // 2, 1),
+            edge_out,
         )
 
     def forward_potentials(
@@ -214,7 +216,7 @@ class NeuralFactorCRFHead(nn.Module):
         zi = z_q_ctx.unsqueeze(2)
         zj = z_q_ctx.unsqueeze(1)
         edge_feat = torch.cat([zi * zj, torch.abs(zi - zj)], dim=-1)
-        g = torch.sigmoid(self.edge_mlp(edge_feat).squeeze(-1))
+        g = 0.05 + 0.95 * torch.sigmoid(self.edge_mlp(edge_feat).squeeze(-1))
 
         off_diag = ~torch.eye(q_max, dtype=torch.bool, device=device).unsqueeze(0)
         valid_q_pair = question_mask.unsqueeze(2) & question_mask.unsqueeze(1) & off_diag
@@ -229,8 +231,180 @@ class NeuralFactorCRFHead(nn.Module):
         return tilde_u, psi, g
 
 
+class MixtureOfWorldsHead(nn.Module):
+    """M2b: Option-Level Slot Attention + Mixture of Factorized Worlds.
+
+    Models P(y_1..y_Q | x) = sum_{m=1}^M pi_m(x) prod_{q=1}^Q P(y_q | m, x).
+    Strictly question- and option-order equivariant, O(M * Q * C) linear scaling,
+    exact tractable joint NLL, exact closed-form marginals, and native k-way gate expressivity.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_hidden: int = 256,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        n_worlds: int = 8,
+        slot_iters: int = 2,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.d_hidden = d_hidden
+        self.n_worlds = n_worlds
+        self.slot_iters = slot_iters
+
+        self.bottleneck = SharedOptionBottleneck(d_model, d_hidden)
+        self.set_encoder = CrossQuestionSetEncoder(d_hidden, n_heads, n_layers, dropout)
+        self.opt_fuse = nn.Sequential(
+            nn.Linear(2 * d_hidden, d_hidden),
+            nn.GELU(),
+            nn.LayerNorm(d_hidden),
+        )
+        self.unary_mlp = nn.Sequential(
+            nn.Linear(2 * d_hidden, d_hidden),
+            nn.GELU(),
+            _zero_init_linear(d_hidden, 1),
+        )
+
+        # Orthogonal world queries scaled to unit per-coordinate std so Slot Attention preserves mode diversity
+        self.world_queries = nn.Parameter(torch.empty(n_worlds, d_hidden))
+        nn.init.orthogonal_(self.world_queries, gain=math.sqrt(d_hidden))
+
+        self.slot_norm = nn.LayerNorm(d_hidden)
+        self.slot_q = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.slot_k = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.slot_v = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.slot_update_norm = nn.LayerNorm(d_hidden)
+        self.slot_mlp = nn.Sequential(
+            nn.Linear(d_hidden, 2 * d_hidden),
+            nn.GELU(),
+            nn.Linear(2 * d_hidden, d_hidden),
+        )
+        self.world_out_norm = nn.LayerNorm(d_hidden)
+
+        self.pi_head = nn.Sequential(
+            nn.LayerNorm(d_hidden),
+            nn.Linear(d_hidden, 1),
+        )
+        self.world_opt_proj = nn.Linear(d_hidden, d_hidden)
+        nn.init.xavier_uniform_(self.world_opt_proj.weight)
+        nn.init.zeros_(self.world_opt_proj.bias)
+        self.opt_world_proj = nn.Linear(d_hidden, d_hidden)
+
+    def forward_mixture(
+        self,
+        unary_logits: torch.Tensor,
+        h_dec: torch.Tensor,
+        h_opt: torch.Tensor,
+        option_mask: torch.Tensor,
+        question_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (log_pi [B, M], world_log_probs [B, M, Q, C], exact_marginals [B, Q, C])."""
+        bsz, q_max, c_max = unary_logits.shape
+        opt_f = option_mask.float()
+
+        z_opt, z_q, _ = self.bottleneck(unary_logits, h_dec, h_opt, option_mask, question_mask)
+        z_q_ctx = self.set_encoder(z_q, question_mask)
+        ctx_exp = z_q_ctx.unsqueeze(2).expand_as(z_opt)
+        joint_opt = torch.cat([z_opt, ctx_exp], dim=-1)
+
+        has_siblings_u = (question_mask.sum(dim=1, keepdim=True) > 1).float().unsqueeze(-1)
+        tilde_u = (unary_logits + self.unary_mlp(joint_opt).squeeze(-1) * has_siblings_u * opt_f).masked_fill(
+            ~option_mask, NEG_INF
+        )
+        opt_ctx = self.opt_fuse(joint_opt) * opt_f.unsqueeze(-1)  # [B, Q, C, H]
+
+        # Option-Level Competitive Slot Attention over flattened (q, c) option tokens
+        opt_flat = opt_ctx.reshape(bsz, q_max * c_max, self.d_hidden)
+        flat_mask = option_mask.reshape(bsz, q_max * c_max)
+        k_opt = self.slot_k(opt_flat)
+        v_opt = self.slot_v(opt_flat)
+
+        slots = self.world_queries.unsqueeze(0).expand(bsz, -1, -1)
+        scale = 1.0 / math.sqrt(self.d_hidden)
+        for _ in range(self.slot_iters):
+            q_s = self.slot_q(self.slot_norm(slots))
+            attn_logits = torch.einsum("bmh,bnh->bmn", q_s, k_opt) * scale
+            attn_logits = attn_logits.masked_fill(~flat_mask.unsqueeze(1), NEG_INF)
+            # Competitive softmax across slots (dim=1)
+            attn = F.softmax(attn_logits, dim=1) * flat_mask.unsqueeze(1).float()
+            attn_w = attn / (attn.sum(dim=-1, keepdim=True) + 1e-6)
+            pooled = torch.einsum("bmn,bnh->bmh", attn_w, v_opt)
+            slots = slots + self.slot_mlp(self.slot_update_norm(slots + pooled))
+
+        slots_n = self.world_out_norm(slots)
+        log_pi = F.log_softmax(self.pi_head(slots_n).squeeze(-1), dim=-1)  # [B, M]
+
+        slot_p = self.world_opt_proj(slots_n)        # [B, M, H]
+        opt_k = self.opt_world_proj(opt_ctx)         # [B, Q, C, H]
+        world_delta = torch.einsum("bmh,bqch->bmqc", slot_p, opt_k) * (2.0 * scale)
+
+        has_siblings_m = (question_mask.sum(dim=1) > 1).float().view(bsz, 1, 1, 1)
+        opt_mask_m = option_mask.unsqueeze(1).expand(-1, self.n_worlds, -1, -1)
+        world_logits = tilde_u.unsqueeze(1) + world_delta * has_siblings_m * opt_mask_m.float()
+        world_log_probs = masked_log_softmax(world_logits, opt_mask_m, dim=-1)
+
+        pi = torch.exp(log_pi)
+        world_probs = torch.where(opt_mask_m, torch.exp(world_log_probs), torch.zeros_like(world_log_probs))
+        marg_probs = torch.einsum("bm,bmqc->bqc", pi, world_probs)
+        return log_pi, world_log_probs, marg_probs
+
+
+class CausalTransformerBlock(nn.Module):
+    """Pre-norm causal Transformer block supporting incremental KV-cache decoding."""
+
+    def __init__(self, d_hidden: int, n_heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.d_hidden = d_hidden
+        self.n_heads = n_heads
+        self.head_dim = d_hidden // n_heads
+        self.norm1 = nn.LayerNorm(d_hidden)
+        self.q_proj = nn.Linear(d_hidden, d_hidden)
+        self.k_proj = nn.Linear(d_hidden, d_hidden)
+        self.v_proj = nn.Linear(d_hidden, d_hidden)
+        self.out_proj = nn.Linear(d_hidden, d_hidden)
+        self.norm2 = nn.LayerNorm(d_hidden)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_hidden, 4 * d_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(4 * d_hidden, d_hidden),
+            nn.Dropout(dropout),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        causal_mask: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        bsz, t_len, _ = x.shape
+        h = self.norm1(x)
+        q = self.q_proj(h).view(bsz, t_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(bsz, t_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(bsz, t_len, self.n_heads, self.head_dim).transpose(1, 2)
+
+        if past_kv is not None:
+            k = torch.cat([past_kv[0], k], dim=2)
+            v = torch.cat([past_kv[1], v], dim=2)
+        present_kv = (k, v)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if causal_mask is not None:
+            scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), NEG_INF)
+        if key_padding_mask is not None:
+            scores = scores.masked_fill(key_padding_mask.unsqueeze(1).unsqueeze(2), NEG_INF)
+        attn = F.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, t_len, self.d_hidden)
+        x = x + self.out_proj(out)
+        x = x + self.ffn(self.norm2(x))
+        return x, present_kv
+
+
 class LatentPointerARHead(nn.Module):
-    """M3: Micro-autoregressive causal pointer Transformer over frozen question/option latents."""
+    """M3: Micro-autoregressive causal pointer Transformer with incremental KV-cache decoding."""
 
     def __init__(
         self,
@@ -251,17 +425,8 @@ class LatentPointerARHead(nn.Module):
         )
         self.bos_embed = nn.Parameter(torch.zeros(d_hidden))
         self.prev_opt_proj = nn.Linear(d_hidden, d_hidden)
-        causal_layer = nn.TransformerEncoderLayer(
-            d_model=d_hidden,
-            nhead=n_heads,
-            dim_feedforward=4 * d_hidden,
-            dropout=dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.causal_decoder = nn.TransformerEncoder(
-            causal_layer, num_layers=n_layers, enable_nested_tensor=False
+        self.causal_blocks = nn.ModuleList(
+            [CausalTransformerBlock(d_hidden, n_heads, dropout) for _ in range(n_layers)]
         )
         self.query_proj = _zero_init_linear(d_hidden, d_hidden)
 
@@ -314,7 +479,6 @@ class LatentPointerARHead(nn.Module):
         ord_q_mask = question_mask[b_idx, perm]
         ord_targets = targets[b_idx, perm]
 
-        # Gather selected target option embeddings for t-1 -> t conditioning
         safe_t = ord_targets.clamp(min=0, max=c_max - 1)
         chosen_opt = ord_z_opt.gather(
             2, safe_t.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, self.d_hidden)
@@ -325,12 +489,13 @@ class LatentPointerARHead(nn.Module):
         if q_max > 1:
             prev_cond[:, 1:] = self.prev_opt_proj(chosen_opt[:, :-1])
 
-        seq_in = (ord_z_q + prev_cond) * ord_q_mask.float().unsqueeze(-1)
+        h = (ord_z_q + prev_cond) * ord_q_mask.float().unsqueeze(-1)
         causal_mask = torch.triu(torch.ones((q_max, q_max), dtype=torch.bool, device=device), diagonal=1)
         has_any = ord_q_mask.any(dim=1, keepdim=True)
         safe_pad = torch.where(has_any, ord_q_mask, torch.ones_like(ord_q_mask))
-        dec_out = self.causal_decoder(seq_in, mask=causal_mask, src_key_padding_mask=~safe_pad)
-        q_vec = self.query_proj(dec_out)
+        for blk in self.causal_blocks:
+            h, _ = blk(h, causal_mask=causal_mask, key_padding_mask=~safe_pad)
+        q_vec = self.query_proj(h)
 
         pointer_delta = torch.einsum("bqh,bqch->bqc", q_vec, ord_z_opt) / math.sqrt(self.d_hidden)
         has_siblings = (ord_q_mask.sum(dim=1, keepdim=True) > 1).float().unsqueeze(-1)
@@ -343,27 +508,31 @@ class LatentPointerARHead(nn.Module):
             "perm": perm,
         }
 
-    def step_logits(
+    def step_logits_cached(
         self,
         step_idx: int,
-        ord_u: torch.Tensor,
-        ord_z_opt: torch.Tensor,
-        ord_z_q: torch.Tensor,
-        ord_opt_mask: torch.Tensor,
+        slot_u: torch.Tensor,
+        slot_z_opt: torch.Tensor,
+        slot_z_q: torch.Tensor,
+        slot_opt_mask: torch.Tensor,
         prev_chosen_opt: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Compute conditional logits [N, C_max] for slot `step_idx` given chosen option embeddings `[N, step_idx, H]`."""
-        n_batch = ord_u.shape[0]
-        device = ord_u.device
-        t_len = step_idx + 1
-        prev_cond = torch.zeros((n_batch, t_len, self.d_hidden), device=device, dtype=ord_z_q.dtype)
-        prev_cond[:, 0] = self.bos_embed
-        if step_idx > 0 and prev_chosen_opt is not None:
-            prev_cond[:, 1:] = self.prev_opt_proj(prev_chosen_opt)
-        seq_in = ord_z_q[:, :t_len] + prev_cond
-        causal_mask = torch.triu(torch.ones((t_len, t_len), dtype=torch.bool, device=device), diagonal=1)
-        dec_out = self.causal_decoder(seq_in, mask=causal_mask)
-        q_vec = self.query_proj(dec_out[:, step_idx])
-        delta = torch.einsum("nh,nch->nc", q_vec, ord_z_opt[:, step_idx]) / math.sqrt(self.d_hidden)
-        logits = ord_u[:, step_idx] + delta * ord_opt_mask[:, step_idx].float()
-        return logits.masked_fill(~ord_opt_mask[:, step_idx], NEG_INF)
+        past_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None,
+        has_siblings: bool = True,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        """Incremental KV-cached step for slot `step_idx` ([N, 1, H] -> [N, C], next_kvs)."""
+        if step_idx == 0 or prev_chosen_opt is None:
+            cond = self.bos_embed.view(1, 1, self.d_hidden).expand(slot_z_q.shape[0], 1, -1)
+        else:
+            cond = self.prev_opt_proj(prev_chosen_opt).unsqueeze(1)
+        h = slot_z_q.unsqueeze(1) + cond
+        next_kvs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for idx, blk in enumerate(self.causal_blocks):
+            pkv = past_kvs[idx] if past_kvs is not None else None
+            h, present = blk(h, past_kv=pkv)
+            next_kvs.append(present)
+        q_vec = self.query_proj(h.squeeze(1))
+        delta = torch.einsum("nh,nch->nc", q_vec, slot_z_opt) / math.sqrt(self.d_hidden)
+        if not has_siblings:
+            delta = torch.zeros_like(delta)
+        logits = (slot_u + delta * slot_opt_mask.float()).masked_fill(~slot_opt_mask, NEG_INF)
+        return logits, next_kvs

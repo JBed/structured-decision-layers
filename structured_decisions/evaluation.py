@@ -13,7 +13,7 @@ import torch
 from .baselines import predict_b0_independent, predict_b1_oracle_ilp
 from .config import ExperimentConfig
 from .heads import NEG_INF, masked_softmax
-from .inference import latent_beam_decode, parallel_max_product_icm
+from .inference import latent_beam_decode, mixture_exact_candidate_decode, parallel_max_product_icm
 from .schemas import build_hard_pairwise_mask, check_hard_constraints, compute_soft_coherence_gap
 
 PredictFn = Callable[[dict[str, Any]], tuple[torch.Tensor, torch.Tensor]]
@@ -75,6 +75,11 @@ def make_predictor(
                 hard_pair_mask=hard_mask,
                 exact_threshold=cfg.exact_threshold,
             )
+            return assign.cpu(), probs.cpu()
+
+        if method == "M2b":
+            log_pi, wlp, marg = model.forward_mixture(u, hd, ho, om, qm)
+            assign, probs, _, _ = mixture_exact_candidate_decode(log_pi, wlp, marg, om, qm)
             return assign.cpu(), probs.cpu()
 
         if method == "M3":
@@ -293,6 +298,9 @@ def benchmark_latency_scaling(
             elif name == "M2":
                 tu, psi, _ = mod.forward_potentials(u, hd, ho, om, qm)
                 _ = parallel_max_product_icm(tu, psi, om, qm, n_seeds=cfg.icm_seeds, n_sweeps=cfg.icm_sweeps, bp_iters=cfg.bp_iters, exact_threshold=0)
+            elif name == "M2b":
+                lp, wlp, marg = mod.forward_mixture(u, hd, ho, om, qm)
+                _ = mixture_exact_candidate_decode(lp, wlp, marg, om, qm)
             elif name == "M3":
                 _ = latent_beam_decode(mod, u, hd, ho, om, qm, beam_size=cfg.ar_beam_size)
 
@@ -305,12 +313,42 @@ def benchmark_latency_scaling(
                 elif name == "M2":
                     tu, psi, _ = mod.forward_potentials(u, hd, ho, om, qm)
                     _ = parallel_max_product_icm(tu, psi, om, qm, n_seeds=cfg.icm_seeds, n_sweeps=cfg.icm_sweeps, bp_iters=cfg.bp_iters, exact_threshold=0)
+                elif name == "M2b":
+                    lp, wlp, marg = mod.forward_mixture(u, hd, ho, om, qm)
+                    _ = mixture_exact_candidate_decode(lp, wlp, marg, om, qm)
                 elif name == "M3":
                     _ = latent_beam_decode(mod, u, hd, ho, om, qm, beam_size=cfg.ar_beam_size)
             if str(device).startswith("cuda"):
                 torch.cuda.synchronize()
             timings[name][int(q_cnt)] = (time.perf_counter() - t0) * 1000.0 / n_runs
     return timings
+
+
+def format_summary_table(
+    regime_results: dict[str, dict[str, dict[str, Any]]],
+    methods: Sequence[str] = ("B0", "B1", "M1", "M2", "M2b", "M3"),
+) -> str:
+    """Format a crisp numeric summary table with paired bootstrap 95% CIs vs B0."""
+    lines: list[str] = []
+    for r_name, r_dict in regime_results.items():
+        lines.append(f"\n=== {r_name} ===")
+        lines.append(
+            f"{'Method':<8} | {'JointEM':>7} | {'HardCVR':>7} | {'SoftGap':>7} | {'ECE':>6} | {'Brier':>6} | {'PermFlip':>8} | {'dJointEM 95% CI vs B0'}"
+        )
+        lines.append("-" * 88)
+        for m in methods:
+            if m not in r_dict:
+                continue
+            d = r_dict[m]
+            ci_str = "ref"
+            if "vs_b0_ci" in d:
+                c = d["vs_b0_ci"]["joint_em"]
+                ci_str = f"{c['mean_diff']:+.3f} [{c['ci_lo']:+.3f}, {c['ci_hi']:+.3f}]"
+            lines.append(
+                f"{m:<8} | {d['joint_em']:7.3f} | {d['hard_cvr']:7.3f} | {d['soft_coherence_gap']:7.3f} | "
+                f"{d['ece']:6.3f} | {d['brier']:6.3f} | {d['perm_flip_rate']:8.4f} | {ci_str}"
+            )
+    return "\n".join(lines)
 
 
 def export_results_json(results: dict[str, Any], path: str | Path) -> Path:

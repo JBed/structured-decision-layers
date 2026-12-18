@@ -9,16 +9,16 @@ import torch
 from torch.utils.data import DataLoader
 
 from .config import ExperimentConfig
-from .heads import CrossQuestionSetHead, LatentPointerARHead, NeuralFactorCRFHead
-from .losses import m1_loss, m2_composite_loss, m3_pointer_loss
+from .heads import CrossQuestionSetHead, LatentPointerARHead, MixtureOfWorldsHead, NeuralFactorCRFHead
+from .losses import m1_loss, m2_composite_loss, m2b_mixture_loss, m3_pointer_loss
 
 
 def build_head(
-    head_type: Literal["M1", "M2", "M3"],
+    head_type: Literal["M1", "M2", "M2b", "M3"],
     d_model: int,
     cfg: ExperimentConfig,
 ) -> torch.nn.Module:
-    """Instantiate one of the three structured coordination heads."""
+    """Instantiate one of the four structured coordination heads."""
     if head_type == "M1":
         return CrossQuestionSetHead(
             d_model=d_model,
@@ -36,6 +36,16 @@ def build_head(
             pair_rank=cfg.pair_rank,
             dropout=cfg.dropout,
         )
+    if head_type == "M2b":
+        return MixtureOfWorldsHead(
+            d_model=d_model,
+            d_hidden=cfg.d_hidden,
+            n_heads=cfg.n_heads,
+            n_layers=cfg.n_layers,
+            n_worlds=cfg.n_worlds,
+            slot_iters=cfg.slot_iters,
+            dropout=cfg.dropout,
+        )
     if head_type == "M3":
         return LatentPointerARHead(
             d_model=d_model,
@@ -44,7 +54,7 @@ def build_head(
             n_layers=cfg.n_layers,
             dropout=cfg.dropout,
         )
-    raise ValueError(f"Unknown head_type={head_type!r}. Expected 'M1', 'M2', or 'M3'.")
+    raise ValueError(f"Unknown head_type={head_type!r}. Expected 'M1', 'M2', 'M2b', or 'M3'.")
 
 
 def _to_device(batch: dict[str, Any], device: str | torch.device) -> dict[str, Any]:
@@ -55,7 +65,7 @@ def _to_device(batch: dict[str, Any], device: str | torch.device) -> dict[str, A
 
 
 def train_head(
-    head_type: Literal["M1", "M2", "M3"],
+    head_type: Literal["M1", "M2", "M2b", "M3"],
     train_loader: DataLoader,
     val_loader: DataLoader | None,
     cfg: ExperimentConfig,
@@ -96,6 +106,20 @@ def train_head(
                     lambda_cal=cfg.lambda_cal,
                     lambda_sparse=cfg.lambda_sparse,
                     bp_iters=min(4, cfg.bp_iters),
+                )
+            elif head_type == "M2b":
+                log_pi, wlp, marg = model.forward_mixture(
+                    b["unary_logits"], b["h_dec"], b["h_opt"], b["option_mask"], b["question_mask"]
+                )
+                loss, _ = m2b_mixture_loss(
+                    log_pi,
+                    wlp,
+                    marg,
+                    b["labels"],
+                    b["option_mask"],
+                    b["question_mask"],
+                    lambda_cal=cfg.lambda_cal,
+                    lambda_wta=cfg.lambda_wta,
                 )
             else:
                 tf = model.forward_teacher_forced(
@@ -146,6 +170,20 @@ def train_head(
                             lambda_cal=cfg.lambda_cal,
                             lambda_sparse=cfg.lambda_sparse,
                             bp_iters=min(4, cfg.bp_iters),
+                        )
+                    elif head_type == "M2b":
+                        log_pi, wlp, marg = model.forward_mixture(
+                            b["unary_logits"], b["h_dec"], b["h_opt"], b["option_mask"], b["question_mask"]
+                        )
+                        vloss, _ = m2b_mixture_loss(
+                            log_pi,
+                            wlp,
+                            marg,
+                            b["labels"],
+                            b["option_mask"],
+                            b["question_mask"],
+                            lambda_cal=cfg.lambda_cal,
+                            lambda_wta=cfg.lambda_wta,
                         )
                     else:
                         tf = model.forward_teacher_forced(

@@ -12,6 +12,7 @@ PALETTE = {
     "B1": "#0ea5e9",
     "M1": "#f59e0b",
     "M2": "#10b981",
+    "M2b": "#ec4899",
     "M2+HardMask": "#047857",
     "M3": "#8b5cf6",
 }
@@ -19,7 +20,7 @@ PALETTE = {
 
 def plot_regime_comparison(
     regime_results: dict[str, dict[str, dict[str, Any]]],
-    methods: Sequence[str] = ("B0", "B1", "M1", "M2", "M3"),
+    methods: Sequence[str] = ("B0", "B1", "M1", "M2", "M2b", "M3"),
 ) -> plt.Figure:
     """Figure 1: Joint Exact Match and Hard Constraint Violation Rate across Regimes 1, 2, 3."""
     regimes = list(regime_results.keys())
@@ -112,6 +113,45 @@ def plot_learned_factor_structure(
     axes[1].set_xlabel(pair_q_names[1])
     axes[1].set_ylabel(pair_q_names[0])
     fig.colorbar(im1, ax=axes[1], fraction=0.046)
+    return fig
+
+
+def plot_world_modes_and_factor_structure(
+    edge_gate: np.ndarray,
+    psi_pair: np.ndarray,
+    question_labels: Sequence[str],
+    world_pi_ambig: np.ndarray,
+    world_pi_unambig: np.ndarray,
+    pair_q_names: tuple[str, str] = ("q_a", "q_b"),
+) -> plt.Figure:
+    """Figure 4 (v2): M2 edge gates + pairwise heatmap + M2b world-mode posteriors pi_m(x)."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.5), constrained_layout=True)
+    im0 = axes[0].imshow(edge_gate, cmap="viridis", vmin=0.0, vmax=1.0)
+    axes[0].set_xticks(range(len(question_labels)))
+    axes[0].set_yticks(range(len(question_labels)))
+    axes[0].set_xticklabels(question_labels, rotation=45, ha="right", fontsize=8)
+    axes[0].set_yticklabels(question_labels, fontsize=8)
+    axes[0].set_title("M2 Learned Edge Gates g(q, r)")
+    fig.colorbar(im0, ax=axes[0], fraction=0.046)
+
+    vmax = max(1e-3, float(np.max(np.abs(psi_pair))))
+    im1 = axes[1].imshow(psi_pair, cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+    axes[1].set_title(f"M2 Pairwise psi({pair_q_names[0]}, {pair_q_names[1]})")
+    axes[1].set_xlabel(pair_q_names[1])
+    axes[1].set_ylabel(pair_q_names[0])
+    fig.colorbar(im1, ax=axes[1], fraction=0.046)
+
+    m_cnt = len(world_pi_ambig)
+    x = np.arange(m_cnt)
+    w = 0.36
+    axes[2].bar(x - w / 2, np.sort(world_pi_unambig)[::-1], width=w, label="Unambiguous (Regime 1)", color="#10b981")
+    axes[2].bar(x + w / 2, np.sort(world_pi_ambig)[::-1], width=w, label="Ambiguous (Regime 2)", color="#ec4899")
+    axes[2].set_xticks(x)
+    axes[2].set_xticklabels([f"W{i+1}" for i in range(m_cnt)])
+    axes[2].set_ylim(0.0, 1.05)
+    axes[2].set_title("M2b Sorted World-Mode Weights pi_m(x)")
+    axes[2].grid(axis="y", alpha=0.25)
+    axes[2].legend(frameon=False, fontsize=8.5)
     return fig
 
 

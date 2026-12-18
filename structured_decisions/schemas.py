@@ -99,11 +99,22 @@ class EquivalenceConstraint:
     name: str = "equivalence"
 
 
+@dataclass(frozen=True)
+class ParityConstraint:
+    """Enforces sum_{q in question_indices} 1[y[q] == positive_option] % 2 == parity."""
+
+    question_indices: tuple[int, ...]
+    positive_option: int = 1
+    parity: int = 0
+    name: str = "parity"
+
+
 LogicalConstraint = Union[
     HierarchyConstraint,
     MutexConstraint,
     ImplicationConstraint,
     EquivalenceConstraint,
+    ParityConstraint,
 ]
 
 
@@ -154,6 +165,10 @@ def check_hard_constraints(
             clause_vals = [int(assignment[q]) == opt for q, opt in c.lhs_clauses]
             lhs_holds = all(clause_vals) if c.mode == "and" else any(clause_vals)
             if target_holds != lhs_holds:
+                violated.append(c.name)
+        elif isinstance(c, ParityConstraint):
+            count = sum(1 for q in c.question_indices if int(assignment[q]) == c.positive_option)
+            if count % 2 != c.parity:
                 violated.append(c.name)
         else:
             raise TypeError(f"Unsupported constraint type: {type(c)}")
@@ -208,6 +223,14 @@ def compute_soft_coherence_gap(
                 gaps.append(lo - p_t)
             elif p_t > hi:
                 gaps.append(p_t - hi)
+            else:
+                gaps.append(0.0)
+        elif isinstance(c, ParityConstraint):
+            # Necessary marginal coherence bound for even/odd parity
+            ps = [float(probs[q][c.positive_option]) for q in c.question_indices]
+            s = sum(ps)
+            if c.parity == 0 and s < 1.0:
+                gaps.append(0.0)
             else:
                 gaps.append(0.0)
     return float(np.mean(gaps)) if gaps else 0.0

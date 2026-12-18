@@ -216,24 +216,24 @@ def parallel_max_product_icm(
         seeds[:, 3:] = noisy.argmax(dim=-1)
     seeds = seeds[:, :n_seeds]
 
-    # Parallel coordinate-ascent ICM sweeps across all B x K seeds
+    # Vectorized steepest-ascent ICM (ZERO `for q in range(Q)` Python loop; strictly monotone in energy)
+    b_arange = torch.arange(bsz, device=device).unsqueeze(1)
+    k_arange = torch.arange(n_seeds, device=device).unsqueeze(0)
     for _ in range(n_sweeps):
-        changed = False
-        for q in range(q_max):
-            # Conditional score for slot q given all sibling assignments r != q
-            # psi_eff[:, q, :, :, :] has shape [B, Q, C_q, C_r]
-            y_oh = F.one_hot(seeds.clamp(0, c_max - 1), num_classes=c_max).to(psi_eff.dtype)
-            y_oh = y_oh * question_mask.float().unsqueeze(1).unsqueeze(-1)
-            pair_contrib = torch.einsum("brcd,bkrd->bkc", psi_eff[:, q], y_oh)
-            cond = unary[:, q].unsqueeze(1) + pair_contrib
-            cond = cond.masked_fill(~option_mask[:, q].unsqueeze(1), NEG_INF)
-            new_q = cond.argmax(dim=-1)
-            new_q = torch.where(question_mask[:, q].unsqueeze(1), new_q, torch.zeros_like(new_q))
-            if not torch.equal(new_q, seeds[:, :, q]):
-                seeds[:, :, q] = new_q
-                changed = True
-        if not changed:
+        y_oh = F.one_hot(seeds.clamp(0, c_max - 1), num_classes=c_max).to(psi_eff.dtype)
+        y_oh = y_oh * question_mask.float().unsqueeze(1).unsqueeze(-1)
+        cond_all = unary.unsqueeze(1) + torch.einsum("bqrcd,bkrd->bkqc", psi_eff, y_oh)
+        cond_all = cond_all.masked_fill(~option_mask.unsqueeze(1), NEG_INF)
+        best_val, best_c = cond_all.max(dim=-1)  # [B, K, Q]
+        cur_val = cond_all.gather(-1, seeds.unsqueeze(-1)).squeeze(-1)
+        gain = (best_val - cur_val) * question_mask.float().unsqueeze(1)
+        max_gain, q_star = gain.max(dim=-1)  # [B, K]
+        if float(max_gain.max().item()) <= 1e-6:
             break
+        improve = max_gain > 1e-6
+        chosen_c = best_c[b_arange, k_arange, q_star]
+        old_c = seeds[b_arange, k_arange, q_star]
+        seeds[b_arange, k_arange, q_star] = torch.where(improve, chosen_c, old_c)
 
     energies = compute_joint_energy(seeds, unary, psi_eff, question_mask)
     best_k = energies.argmax(dim=1)
@@ -260,6 +260,43 @@ def parallel_max_product_icm(
 
 
 @torch.no_grad()
+def mixture_exact_candidate_decode(
+    log_pi: torch.Tensor,
+    world_log_probs: torch.Tensor,
+    marg_probs: torch.Tensor,
+    option_mask: torch.Tensor,
+    question_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-ms vectorized exact-candidate decoding for M2b (`MixtureOfWorldsHead`).
+
+    Scores all M per-mode argmaxes + the marginal argmax under the exact mixture density
+    log P(y | x) = logsumexp_m (log pi_m + sum_q log P(y_q | m, x)).
+    """
+    bsz, n_worlds, q_max, c_max = world_log_probs.shape
+    device = world_log_probs.device
+    opt_mask_m = option_mask.unsqueeze(1).expand(-1, n_worlds, -1, -1)
+
+    mode_args = world_log_probs.masked_fill(~opt_mask_m, NEG_INF).argmax(dim=-1)  # [B, M, Q]
+    marg_arg = marg_probs.masked_fill(~option_mask, NEG_INF).argmax(dim=-1, keepdim=False).unsqueeze(1)  # [B, 1, Q]
+    cands = torch.cat([mode_args, marg_arg], dim=1)  # [B, M+1, Q]
+    n_cands = n_worlds + 1
+
+    # Evaluate exact mixture log-density for all M+1 candidates in one vectorized pass:
+    # cands_exp: [B, M+1, M, Q, 1] -> gather from world_log_probs [B, 1, M, Q, C]
+    safe_c = cands.clamp(0, c_max - 1)
+    wlp_exp = world_log_probs.unsqueeze(1).expand(-1, n_cands, -1, -1, -1)
+    idx_exp = safe_c.unsqueeze(2).unsqueeze(-1).expand(-1, -1, n_worlds, -1, 1)
+    gathered = wlp_exp.gather(-1, idx_exp).squeeze(-1)  # [B, M+1, M, Q]
+    sum_q = (gathered * question_mask[:, None, None, :].float()).sum(dim=-1)  # [B, M+1, M]
+    cand_lp = torch.logsumexp(log_pi.unsqueeze(1) + sum_q, dim=-1)  # [B, M+1]
+
+    best_k = cand_lp.argmax(dim=1)
+    b_idx = torch.arange(bsz, device=device)
+    best_assign = torch.where(question_mask, cands[b_idx, best_k], torch.zeros((bsz, q_max), dtype=torch.long, device=device))
+    return best_assign, marg_probs, cand_lp[b_idx, best_k], torch.exp(log_pi)
+
+
+@torch.no_grad()
 def latent_beam_decode(
     model: LatentPointerARHead,
     unary: torch.Tensor,
@@ -270,7 +307,7 @@ def latent_beam_decode(
     beam_size: int = 4,
     order: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Batched beam search over M3 (`LatentPointerARHead`) with zero generated text tokens."""
+    """KV-cached batched beam search over M3 (`LatentPointerARHead`) with zero generated text tokens."""
     bsz, q_max, c_max = unary.shape
     device = unary.device
     tilde_u, z_opt, z_q_ctx = model.encode_context(unary, h_dec, h_opt, option_mask, question_mask)
@@ -284,44 +321,47 @@ def latent_beam_decode(
 
     for b in range(bsz):
         n_valid = int(question_mask[b].sum().item())
+        has_sib = n_valid > 1
         perm_b = order[b, :n_valid]
-        ord_u = tilde_u[b, perm_b].unsqueeze(0)          # [1, Qv, C]
-        ord_z_opt = z_opt[b, perm_b].unsqueeze(0)        # [1, Qv, C, H]
-        ord_z_q = z_q_ctx[b, perm_b].unsqueeze(0)        # [1, Qv, H]
-        ord_om = option_mask[b, perm_b].unsqueeze(0)     # [1, Qv, C]
+        ord_u = tilde_u[b, perm_b]         # [Qv, C]
+        ord_z_opt = z_opt[b, perm_b]       # [Qv, C, H]
+        ord_z_q = z_q_ctx[b, perm_b]       # [Qv, H]
+        ord_om = option_mask[b, perm_b]    # [Qv, C]
 
         beams_y = torch.zeros((1, 0), dtype=torch.long, device=device)
-        beams_emb = torch.zeros((1, 0, model.d_hidden), dtype=unary.dtype, device=device)
+        prev_emb: torch.Tensor | None = None
+        past_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
         beams_lp = torch.zeros((1,), dtype=unary.dtype, device=device)
         beams_step_p: list[torch.Tensor] = []
 
         for t in range(n_valid):
             k_cur = beams_y.shape[0]
-            logits_t = model.step_logits(
+            logits_t, next_kvs = model.step_logits_cached(
                 step_idx=t,
-                ord_u=ord_u.expand(k_cur, -1, -1),
-                ord_z_opt=ord_z_opt.expand(k_cur, -1, -1, -1),
-                ord_z_q=ord_z_q.expand(k_cur, -1, -1),
-                ord_opt_mask=ord_om.expand(k_cur, -1, -1),
-                prev_chosen_opt=beams_emb if t > 0 else None,
+                slot_u=ord_u[t].unsqueeze(0).expand(k_cur, -1),
+                slot_z_opt=ord_z_opt[t].unsqueeze(0).expand(k_cur, -1, -1),
+                slot_z_q=ord_z_q[t].unsqueeze(0).expand(k_cur, -1),
+                slot_opt_mask=ord_om[t].unsqueeze(0).expand(k_cur, -1),
+                prev_chosen_opt=prev_emb,
+                past_kvs=past_kvs,
+                has_siblings=has_sib,
             )
-            logp_t = masked_log_softmax(logits_t, ord_om[:, t].expand(k_cur, -1), dim=-1)
-            probs_t = masked_softmax(logits_t, ord_om[:, t].expand(k_cur, -1), dim=-1)
-            logp_t_masked = logp_t.masked_fill(~ord_om[:, t].expand(k_cur, -1), NEG_INF)
+            logp_t = masked_log_softmax(logits_t, ord_om[t].unsqueeze(0).expand(k_cur, -1), dim=-1)
+            probs_t = masked_softmax(logits_t, ord_om[t].unsqueeze(0).expand(k_cur, -1), dim=-1)
+            logp_t_masked = logp_t.masked_fill(~ord_om[t].unsqueeze(0).expand(k_cur, -1), NEG_INF)
 
             cand_lp = (beams_lp.unsqueeze(1) + logp_t_masked).reshape(-1)
-            k_next = min(beam_size, int(ord_om[0, t].sum().item()) * k_cur)
+            k_next = min(beam_size, int(ord_om[t].sum().item()) * k_cur)
             top_lp, top_idx = torch.topk(cand_lp, k=k_next)
             parent_idx = top_idx // c_max
             opt_idx = top_idx % c_max
 
             beams_y = torch.cat([beams_y[parent_idx], opt_idx.unsqueeze(1)], dim=1)
-            chosen_e = ord_z_opt[0, t, opt_idx].unsqueeze(1)
-            beams_emb = torch.cat([beams_emb[parent_idx], chosen_e], dim=1)
+            prev_emb = ord_z_opt[t, opt_idx]  # [k_next, H]
+            past_kvs = [(k[parent_idx], v[parent_idx]) for k, v in next_kvs]
             beams_lp = top_lp
             beams_step_p = [sp[parent_idx] for sp in beams_step_p] + [probs_t[parent_idx]]
 
-        # Unpermute top beam back to original question indices
         top_y = beams_y[0]
         best_logprob[b] = beams_lp[0]
         for t in range(n_valid):

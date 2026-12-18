@@ -146,6 +146,41 @@ def m2_composite_loss(
     }
 
 
+def m2b_mixture_loss(
+    log_pi: torch.Tensor,
+    world_log_probs: torch.Tensor,
+    marg_probs: torch.Tensor,
+    targets: torch.Tensor,
+    option_mask: torch.Tensor,
+    question_mask: torch.Tensor,
+    lambda_cal: float = 0.25,
+    lambda_wta: float = 0.25,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """M2b loss: exact per-question joint NLL + WTA-on-likelihood sharpening + exact marginal Brier."""
+    bsz, n_worlds, _q_max, c_max = world_log_probs.shape
+    safe_t = targets.clamp(min=0, max=c_max - 1)
+    idx = safe_t[:, None, :, None].expand(-1, n_worlds, -1, 1)
+    lp_y = world_log_probs.gather(-1, idx).squeeze(-1)  # [B, M, Q]
+    q_f = question_mask.float()
+    world_joint_lp = (lp_y * q_f.unsqueeze(1)).sum(dim=-1)  # [B, M]
+    joint_lp = torch.logsumexp(log_pi + world_joint_lp, dim=-1)  # [B]
+    q_counts = q_f.sum(dim=-1).clamp(min=1.0)
+    l_nll = (-joint_lp / q_counts).mean()
+
+    # Winner-Take-All sharpening selected by world_joint_lp ONLY (never log_pi -> no mode collapse)
+    m_star = world_joint_lp.detach().argmax(dim=-1)
+    l_wta = (-world_joint_lp[torch.arange(bsz, device=log_pi.device), m_star] / q_counts).mean()
+
+    l_cal = _masked_brier(marg_probs, targets, option_mask, question_mask)
+    total = l_nll + lambda_wta * l_wta + lambda_cal * l_cal
+    return total, {
+        "loss": float(total.item()),
+        "nll": float(l_nll.item()),
+        "wta": float(l_wta.item()),
+        "cal": float(l_cal.item()),
+    }
+
+
 def m3_pointer_loss(
     ordered_logits: torch.Tensor,
     ordered_targets: torch.Tensor,

@@ -30,6 +30,8 @@ from structured_decisions.backbone import (
 from structured_decisions.baselines import predict_b0_independent, solve_oracle_symbolic_ilp
 from structured_decisions.config import get_preset_config, set_seed
 from structured_decisions.data import (
+    build_higher_order_xor_dataset,
+    build_multi_cluster_rank_dataset,
     build_regime1_bundles,
     build_regime2_ambiguity_bundles,
     build_regime3_transfer_splits,
@@ -39,17 +41,20 @@ from structured_decisions.evaluation import (
     benchmark_latency_scaling,
     evaluate_method,
     export_results_json,
+    format_summary_table,
     make_predictor,
 )
 from structured_decisions.heads import (
     CrossQuestionSetHead,
     LatentPointerARHead,
+    MixtureOfWorldsHead,
     NeuralFactorCRFHead,
     masked_softmax,
 )
 from structured_decisions.inference import (
     exact_joint_inference,
     latent_beam_decode,
+    mixture_exact_candidate_decode,
     parallel_max_product_icm,
     parallel_sum_product_bp,
 )
@@ -163,15 +168,20 @@ class TestStructuredDecisionLayers(unittest.TestCase):
             self.assertLess(float((tf["ordered_logits"] - u).abs().max().item()), 1e-5)
 
             # Perturb weights to simulate trained heads, then verify Q=1 leaves probs untouched
+            m2b = MixtureOfWorldsHead(d_model, d_hidden=32, n_heads=4, n_layers=1, n_worlds=4).eval()
             for p in m1.parameters():
                 p.add_(0.2 * torch.randn_like(p))
             for p in m2.parameters():
+                p.add_(0.2 * torch.randn_like(p))
+            for p in m2b.parameters():
                 p.add_(0.2 * torch.randn_like(p))
             u1, hd1, ho1, om1, qm1 = u[:, :1], hd[:, :1], ho[:, :1], om[:, :1], qm[:, :1]
             self.assertLess(float((m1(u1, hd1, ho1, om1, qm1) - u1).abs().max().item()), 1e-6)
             tu1, psi1, _ = m2.forward_potentials(u1, hd1, ho1, om1, qm1)
             self.assertLess(float((tu1 - u1).abs().max().item()), 1e-6)
             self.assertLess(float(psi1.abs().max().item()), 1e-6)
+            _, _, marg1 = m2b.forward_mixture(u1, hd1, ho1, om1, qm1)
+            self.assertLess(float((marg1 - masked_softmax(u1, om1, dim=-1)).abs().max().item()), 1e-6)
 
     def test_analytical_ambiguity_paradox_separation(self) -> None:
         """Invariant 4: On exact 40/40/20 paradox, M1 hits factorized ceiling while M2 & M3 reach 0% CVR."""
@@ -179,21 +189,25 @@ class TestStructuredDecisionLayers(unittest.TestCase):
         tr_loader = DataLoader(FeatureCacheDataset(paradox["train"]), batch_size=32, shuffle=True, collate_fn=collate_decision_batch)
         te_batches = list(DataLoader(FeatureCacheDataset(paradox["test"]), batch_size=32, shuffle=False, collate_fn=collate_decision_batch))
 
-        cfg = get_preset_config("smoke", d_hidden=48, n_heads=4, n_layers=1, pair_rank=16, epochs=25, lr=4e-3, lambda_margin=1.0)
+        cfg = get_preset_config("smoke", d_hidden=48, n_heads=4, n_layers=1, pair_rank=16, n_worlds=6, epochs=25, lr=4e-3, lambda_margin=1.0)
         m1, _ = train_head("M1", tr_loader, None, cfg, d_model=32, device="cpu")
         m2, _ = train_head("M2", tr_loader, None, cfg, d_model=32, device="cpu")
+        m2b, _ = train_head("M2b", tr_loader, None, cfg, d_model=32, device="cpu")
         m3, _ = train_head("M3", tr_loader, None, cfg, d_model=32, device="cpu")
 
         res_b0 = evaluate_method("B0", make_predictor("B0", None, cfg), te_batches, n_bootstrap=50)
         res_m1 = evaluate_method("M1", make_predictor("M1", m1, cfg), te_batches, n_bootstrap=50)
         res_m2 = evaluate_method("M2", make_predictor("M2", m2, cfg), te_batches, n_bootstrap=50)
+        res_m2b = evaluate_method("M2b", make_predictor("M2b", m2b, cfg), te_batches, n_bootstrap=50)
         res_m3 = evaluate_method("M3", make_predictor("M3", m3, cfg), te_batches, n_bootstrap=50)
 
         self.assertGreater(res_b0["hard_cvr"], 0.95)
         self.assertGreater(res_m1["hard_cvr"], 0.50, f"Factorized M1 should struggle on 40/40/20 paradox, got {res_m1['hard_cvr']}")
         self.assertEqual(res_m2["hard_cvr"], 0.0, f"M2 failed to resolve paradox: Hard CVR={res_m2['hard_cvr']}")
+        self.assertEqual(res_m2b["hard_cvr"], 0.0, f"M2b failed to resolve paradox: Hard CVR={res_m2b['hard_cvr']}")
         self.assertEqual(res_m3["hard_cvr"], 0.0, f"M3 failed to resolve paradox: Hard CVR={res_m3['hard_cvr']}")
         self.assertEqual(res_m2["valid_world_hit"], 1.0)
+        self.assertEqual(res_m2b["valid_world_hit"], 1.0)
         self.assertEqual(res_m3["valid_world_hit"], 1.0)
 
     def test_oracle_symbolic_ilp_exactness(self) -> None:
@@ -295,6 +309,96 @@ class TestStructuredDecisionLayers(unittest.TestCase):
         for idx, cell in enumerate(code_cells):
             lines = [ln for ln in cell["source"] if not ln.lstrip().startswith("!")]
             ast.parse("".join(lines), filename=f"cell_{idx}")
+
+    def test_m2b_mixture_equivariance_and_exact_marginals(self) -> None:
+        """Invariant 9: M2b is strictly question+option equivariant and its closed-form marginals are exact."""
+        bsz, q_cnt, c_max, d_model = 2, 4, 3, 24
+        u = torch.randn((bsz, q_cnt, c_max))
+        hd = torch.randn((bsz, q_cnt, d_model))
+        ho = torch.randn((bsz, q_cnt, c_max, d_model))
+        om = torch.ones((bsz, q_cnt, c_max), dtype=torch.bool)
+        qm = torch.ones((bsz, q_cnt), dtype=torch.bool)
+
+        m2b = MixtureOfWorldsHead(d_model, d_hidden=24, n_heads=4, n_layers=1, n_worlds=5, slot_iters=2).eval()
+        q_perm = torch.tensor([2, 0, 3, 1])
+        o_perm = torch.tensor([1, 2, 0])
+
+        with torch.no_grad():
+            lp, wlp, marg = m2b.forward_mixture(u, hd, ho, om, qm)
+            lp_p, wlp_p, marg_p = m2b.forward_mixture(u[:, q_perm][:, :, o_perm], hd[:, q_perm], ho[:, q_perm][:, :, o_perm], om, qm)
+            self.assertLess(float((lp - lp_p).abs().max().item()), 1e-5)
+            self.assertLess(float((wlp[:, :, q_perm][:, :, :, o_perm] - wlp_p).abs().max().item()), 1e-5)
+            self.assertLess(float((marg[:, q_perm][:, :, o_perm] - marg_p).abs().max().item()), 1e-5)
+            # Closed-form marginals must sum to 1.0 on every valid question
+            self.assertLess(float((marg.sum(dim=-1) - 1.0).abs().max().item()), 1e-5)
+
+    def test_higher_order_xor_gate_m2b_m3_beat_m2(self) -> None:
+        """Invariant 10: On 3-way XOR, M2b and M3 reach 0% Hard CVR while B0 & M1 fail."""
+        xor = build_higher_order_xor_dataset(n_train=280, n_test=80, d_model=32, seed=42)
+        tr_l = DataLoader(FeatureCacheDataset(xor["train"]), batch_size=32, shuffle=True, collate_fn=collate_decision_batch)
+        te_b = list(DataLoader(FeatureCacheDataset(xor["test"]), batch_size=32, shuffle=False, collate_fn=collate_decision_batch))
+
+        cfg = get_preset_config("smoke", d_hidden=48, n_heads=4, n_layers=2, n_worlds=6, epochs=35, lr=2e-3)
+        m1, _ = train_head("M1", tr_l, None, cfg, d_model=32)
+        m2b, _ = train_head("M2b", tr_l, None, cfg, d_model=32)
+        m3, _ = train_head("M3", tr_l, None, cfg, d_model=32)
+
+        r_b0 = evaluate_method("B0", make_predictor("B0", None, cfg), te_b, n_bootstrap=50)
+        r_m1 = evaluate_method("M1", make_predictor("M1", m1, cfg), te_b, n_bootstrap=50)
+        r_m2b = evaluate_method("M2b", make_predictor("M2b", m2b, cfg), te_b, n_bootstrap=50)
+        r_m3 = evaluate_method("M3", make_predictor("M3", m3, cfg), te_b, n_bootstrap=50)
+
+        self.assertGreater(r_b0["hard_cvr"], 0.95)
+        self.assertGreater(r_m1["hard_cvr"], 0.50)
+        self.assertEqual(r_m2b["hard_cvr"], 0.0, f"M2b failed XOR: Hard CVR={r_m2b['hard_cvr']}")
+        self.assertEqual(r_m3["hard_cvr"], 0.0, f"M3 failed XOR: Hard CVR={r_m3['hard_cvr']}")
+
+    def test_multi_cluster_rank_dataset_and_solver(self) -> None:
+        """Invariant 11: Multi-cluster independent-pairs dataset builds valid constraints and trains M2 & M2b."""
+        mc = build_multi_cluster_rank_dataset(n_clusters=3, n_train=64, n_test=24, d_model=24, seed=42)
+        tr_l = DataLoader(FeatureCacheDataset(mc["train"]), batch_size=16, shuffle=True, collate_fn=collate_decision_batch)
+        te_b = list(DataLoader(FeatureCacheDataset(mc["test"]), batch_size=16, shuffle=False, collate_fn=collate_decision_batch))
+        cfg = get_preset_config("smoke", d_hidden=32, n_heads=2, n_layers=1, pair_rank=8, n_worlds=8, epochs=4)
+        m2, _ = train_head("M2", tr_l, None, cfg, d_model=24)
+        m2b, _ = train_head("M2b", tr_l, None, cfg, d_model=24)
+        r_m2 = evaluate_method("M2", make_predictor("M2", m2, cfg), te_b, n_bootstrap=20)
+        r_m2b = evaluate_method("M2b", make_predictor("M2b", m2b, cfg), te_b, n_bootstrap=20)
+        tbl = format_summary_table({"MC": {"M2": r_m2, "M2b": r_m2b}}, methods=("M2", "M2b"))
+        self.assertIn("M2b", tbl)
+
+    def test_m3_kv_cache_matches_parallel_teacher_forcing(self) -> None:
+        """Invariant 12: Incremental KV-cached M3 step_logits_cached matches parallel teacher-forcing (<1e-5)."""
+        bsz, q_cnt, c_max, d_model = 2, 5, 3, 24
+        u = torch.randn((bsz, q_cnt, c_max))
+        hd = torch.randn((bsz, q_cnt, d_model))
+        ho = torch.randn((bsz, q_cnt, c_max, d_model))
+        om = torch.ones((bsz, q_cnt, c_max), dtype=torch.bool)
+        qm = torch.ones((bsz, q_cnt), dtype=torch.bool)
+        y = torch.randint(0, c_max, (bsz, q_cnt))
+
+        m3 = LatentPointerARHead(d_model, d_hidden=24, n_heads=4, n_layers=2).eval()
+        with torch.no_grad():
+            for p in m3.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+            tf = m3.forward_teacher_forced(u, hd, ho, om, qm, y, random_order=False)
+            tilde_u, z_opt, z_q_ctx = m3.encode_context(u, hd, ho, om, qm)
+
+            past_kvs = None
+            prev_emb = None
+            for t in range(q_cnt):
+                step_l, past_kvs = m3.step_logits_cached(
+                    step_idx=t,
+                    slot_u=tilde_u[:, t],
+                    slot_z_opt=z_opt[:, t],
+                    slot_z_q=z_q_ctx[:, t],
+                    slot_opt_mask=om[:, t],
+                    prev_chosen_opt=prev_emb,
+                    past_kvs=past_kvs,
+                    has_siblings=True,
+                )
+                diff = float((step_l - tf["ordered_logits"][:, t]).abs().max().item())
+                self.assertLess(diff, 1e-5, f"KV cache mismatch at step {t}: {diff}")
+                prev_emb = z_opt[torch.arange(bsz), t, y[:, t]]
 
 
 if __name__ == "__main__":

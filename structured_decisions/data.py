@@ -14,6 +14,7 @@ from .schemas import (
     ImplicationConstraint,
     LogicalConstraint,
     MutexConstraint,
+    ParityConstraint,
     QuestionSpec,
     check_hard_constraints,
 )
@@ -567,6 +568,134 @@ def build_synthetic_paradox_dataset(
                     "questions": qs,
                     "constraints": constraints,
                     "valid_world_posteriors": world_posteriors,
+                }
+            )
+        out[split] = items
+    return out
+
+
+def build_higher_order_xor_dataset(
+    n_train: int = 320,
+    n_test: int = 120,
+    d_model: int = 32,
+    seed: int = 42,
+) -> dict[str, list[dict[str, Any]]]:
+    """3-way XOR higher-order gate: y0 XOR y1 == y2 (even parity: sum(y) % 2 == 0).
+
+    Valid worlds: (1,0,1)@0.30, (0,1,1)@0.30, (1,1,0)@0.25, (0,0,0)@0.15.
+    Exact Bayes marginals: P(y0=1)=0.55, P(y1=1)=0.55, P(y2=1)=0.60 -> independent argmax (1,1,1)
+    VIOLATES XOR (100% Hard CVR). Pure pairwise energies cannot separate even vs odd parity,
+    whereas M2b (M >= 4) and M3 represent XOR exactly with 0% Hard CVR.
+    """
+    rng = np.random.default_rng(seed + 13)
+    qs = (
+        QuestionSpec("bit_a", "noul", "Is condition A active?", ("no", "yes")),
+        QuestionSpec("bit_b", "noul", "Is condition B active?", ("no", "yes")),
+        QuestionSpec("xor_out", "noul", "Is A XOR B active?", ("no", "yes")),
+    )
+    constraints: tuple[LogicalConstraint, ...] = (
+        ParityConstraint(question_indices=(0, 1, 2), positive_option=1, parity=0, name="xor_parity"),
+    )
+    world_posteriors = (
+        ((1, 0, 1), 0.30),
+        ((0, 1, 1), 0.30),
+        ((1, 1, 0), 0.30),
+        ((0, 0, 0), 0.10),
+    )
+    q_basis = rng.normal(0.0, 1.0 / np.sqrt(d_model), size=(3, d_model)).astype(np.float32)
+    opt_basis = rng.normal(0.0, 1.0 / np.sqrt(d_model), size=(3, 2, d_model)).astype(np.float32)
+    exact_marginals = np.array([[0.40, 0.60], [0.40, 0.60], [0.40, 0.60]], dtype=np.float32)
+    exact_log_marginals = np.log(exact_marginals)
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for split, count in (("train", n_train), ("test", n_test)):
+        items: list[dict[str, Any]] = []
+        for i in range(count):
+            u = rng.random()
+            if u < 0.30:
+                y = (1, 0, 1)
+            elif u < 0.60:
+                y = (0, 1, 1)
+            elif u < 0.90:
+                y = (1, 1, 0)
+            else:
+                y = (0, 0, 0)
+            items.append(
+                {
+                    "bundle_id": f"synth_xor_{split}_{i}",
+                    "regime": "regime2_xor",
+                    "domain": "higher_order_xor",
+                    "unary_logits": exact_log_marginals.copy(),
+                    "h_dec": (q_basis + rng.normal(0.0, 0.03, size=(3, d_model))).astype(np.float32),
+                    "h_opt": (opt_basis + rng.normal(0.0, 0.03, size=(3, 2, d_model))).astype(np.float32),
+                    "option_counts": [2, 2, 2],
+                    "labels": list(y),
+                    "questions": qs,
+                    "constraints": constraints,
+                    "valid_world_posteriors": world_posteriors,
+                }
+            )
+        out[split] = items
+    return out
+
+
+def build_multi_cluster_rank_dataset(
+    n_clusters: int = 4,
+    n_train: int = 400,
+    n_test: int = 120,
+    d_model: int = 48,
+    seed: int = 42,
+) -> dict[str, list[dict[str, Any]]]:
+    """K independent coupled binary pairs (Q = 2K, 2^K valid global worlds).
+
+    Stress-tests M2b's M-mode combinatorial rank limit vs. pairwise M2 and causal M3.
+    """
+    rng = np.random.default_rng(seed + 29)
+    q_cnt = 2 * n_clusters
+    qs = tuple(
+        QuestionSpec(f"c{k}_{side}", "noul", f"Cluster {k} {side} indicator?", ("no", "yes"))
+        for k in range(n_clusters)
+        for side in ("left", "right")
+    )
+    constraints: tuple[LogicalConstraint, ...] = tuple(
+        EquivalenceConstraint(
+            target_q=2 * k + 1,
+            target_opt=1,
+            lhs_clauses=((2 * k, 1),),
+            mode="and",
+            name=f"pair_eq_{k}",
+        )
+        for k in range(n_clusters)
+    )
+    q_basis = rng.normal(0.0, 1.0 / np.sqrt(d_model), size=(q_cnt, d_model)).astype(np.float32)
+    opt_basis = rng.normal(0.0, 1.0 / np.sqrt(d_model), size=(q_cnt, 2, d_model)).astype(np.float32)
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for split, count in (("train", n_train), ("test", n_test)):
+        items: list[dict[str, Any]] = []
+        for i in range(count):
+            y: list[int] = []
+            unary = np.zeros((q_cnt, 2), dtype=np.float32)
+            for k in range(n_clusters):
+                val = int(rng.random() < 0.55)
+                y.extend([val, val])
+                for offset in (0, 1):
+                    raw = rng.normal(0.0, 1.0, size=(2,)).astype(np.float32)
+                    raw[val] += 1.0
+                    unary[2 * k + offset] = raw - np.log(np.sum(np.exp(raw - np.max(raw)))) - np.max(raw)
+            items.append(
+                {
+                    "bundle_id": f"multicluster_{split}_{i}",
+                    "regime": "regime2_multicluster",
+                    "domain": f"multi_cluster_k{n_clusters}",
+                    "unary_logits": unary,
+                    "h_dec": (q_basis + rng.normal(0.0, 0.04, size=(q_cnt, d_model))).astype(np.float32),
+                    "h_opt": (opt_basis + rng.normal(0.0, 0.04, size=(q_cnt, 2, d_model))).astype(np.float32),
+                    "option_counts": [2] * q_cnt,
+                    "labels": y,
+                    "questions": qs,
+                    "constraints": constraints,
+                    "valid_world_posteriors": None,
                 }
             )
         out[split] = items
